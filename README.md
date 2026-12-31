@@ -27,7 +27,7 @@ concurrent-tunnel capacity test. Raw data: `bench/server_benchmarks.json`.
 
 | Project | Language / License | Throughput (up / down) | **Download CPU cost** | CONNECT latency | RSS / tunnel | Binary | Core (CONNECT, IPv4/6, DNS) | UDP | Auth | Dest. ACL |
 |---|---|---|---:|---:|---:|---:|:---:|:---:|:---:|:---:|
-| **Vena (this repo)** | Blood / MIT | 15.91 / 16.53 Gbps | **143.4 ms/GiB** | **257.8 µs** (median 244.8) | **1.94 KiB** | 449 KB | ✅ | ❌ | ✅ | ✅ |
+| **Vena** | Blood / MIT | 15.91 / 16.53 Gbps | **143.4 ms/GiB** | **257.8 µs** (median 244.8) | **1.94 KiB** | 449 KB | ✅ | ❌ | ✅ | ✅ |
 | [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 8.54 / 8.89 Gbps | 717.8 ms/GiB | 272.4 µs | 17.28 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
 | [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | 14.93 / 15.04 Gbps | 194.7 ms/GiB | 300.7 µs | 4.30 KiB | 191 KB | ✅ | ✅ | ✅ | ❌ |
 | [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | 11.07 / 12.75 Gbps | 400.0 ms/GiB | 322.7 µs | 19.47 KiB | 384 KB | ✅ | ✅ | ✅ | ✅ |
