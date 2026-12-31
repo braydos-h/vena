@@ -17,33 +17,32 @@ It is intentionally small and single-purpose: a non-blocking event loop, asynchr
 workers, bounded reusable buffers, destination allowlisting, connection limits, and
 configurable timeouts.
 
-## Performance and Comparison Snapshot
+## Performance and Feature Comparison
 
-Same-machine measurements below use 1 logical CPU and loopback networking. **Vena and microsocks
-were benchmarked** with this repository's native Blood load generator; the other projects are
-compared by architecture and feature scope only and were **not benchmarked here**. Vena's
-headline throughput comes from `bench/results.json`; the head-to-head microsocks numbers use
-fixed-length sink acknowledgements so upload can be compared fairly (microsocks does not forward
-TCP half-close; see [Comparison with Other SOCKS5 Servers](#comparison-with-other-socks5-servers)).
+Measured on 1 logical CPU, Linux x86-64 loopback, 256 MiB transfers. Only Vena and microsocks
+were benchmarked here; other projects are feature comparisons from upstream docs (2026-12-31).
 
-| Project | Language / License | Architecture | SOCKS5 scope | Auth and destination policy | Performance (this machine) / notes |
-|---|---|---|---|---|---|
-| **Vena (this repo)** | Blood / MIT | Single `Poll` event loop + 2 DNS worker threads; lazy pooled 64 KiB buffers | `CONNECT`, IPv4/IPv6/domain | No-auth only; `--allow` host/subdomain/IPv4/IPv6 CIDR + port, resolved-IP filtering, max-conns, 3 timeouts | **12.46 Gbps up / 13.11 Gbps down** (256 MiB mean); **245.8 µs** CONNECT; **1.43 KiB** RSS per idle tunnel; 440,736 B binary |
-| [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | Thread per client; blocking `poll` relay | `CONNECT`, IPv4/IPv6/domain | No-auth, user/pass, auth-once; client-IP whitelist only; relay `-t` timeout | **7.87 Gbps** up-fixed / **9.90 Gbps** down (same-harness 256 MiB × 5 mean); 276.6 µs CONNECT; 17.28 KiB/tunnel; **23,040 B** binary |
-| [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | Multi-worker C server; YAML config; C/Java/Kotlin APIs | `CONNECT`, `UDP ASSOCIATE`, `FWD UDP` | Multi-user auth file with live reload; per-user limits via firewall mark; bind/mark/TFO | Not benchmarked here; broader UDP + config-file feature set |
-| [3proxy](https://github.com/3proxy/3proxy) | C / custom BSD-style (also Apache-2.0/GPL/LGPL) | Threaded multi-protocol proxy suite | `CONNECT`, `UDP ASSOCIATE`, `BIND` | User/pass, RADIUS, DNS/Windows auth; rich ACL by user/source/destination/time, quotas | Not benchmarked here; largest feature set (HTTP/FTP/SMTP/DNS/TLS/admin) |
-| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | Embeddable library; goroutine per connection | `CONNECT` | No-auth/user/pass; programmatic `Ruleset` and resolver | Not benchmarked here; library, not a standalone daemon |
-| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | Embeddable library; goroutine + buffer pools | `CONNECT`, `UDP ASSOCIATE` | No-auth/user/pass; programmatic filtering and resolver | Not benchmarked here; more features than armon's library |
-| [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | Async Tokio client/server library | `CONNECT` + UDP | No-auth/user/pass/custom `AuthMethod`; custom handlers/routing | Not benchmarked here; library on Tokio |
-| [GOST](https://github.com/go-gost/gost) | Go / MIT | Multi-protocol tunnel/proxy platform | SOCKS5 + HTTP/TLS/WS/gRPC/SS/SNI tunnels | User/pass, TLS, routing and permission controls | Not benchmarked here; full proxy/tunnel platform |
+| Project | Language / License | Throughput (up / down) | CONNECT latency | RSS / tunnel | Binary | Core (CONNECT, IPv4/6, DNS) | UDP | Auth | Dest. ACL |
+|---|---|---|---:|---:|---:|:---:|:---:|:---:|:---:|
+| **Vena (this repo)** | Blood / MIT | **12.46 / 13.11 Gbps** | **245.8 µs** | **1.43 KiB** | 441 KB | ✅ | ❌ | ❌ | ✅ |
+| [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 7.87 / 9.90 Gbps | 276.6 µs | 17.3 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
+| [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | — | — | — | — | ✅ | ✅ | ✅ | ❌ |
+| [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | — | — | — | — | ✅ | ✅ | ✅ | ✅ |
+| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | — | — | — | — | ✅ | ❌ | ✅ | ✅ (API) |
+| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | — | — | — | — | ✅ | ✅ | ✅ | ✅ (API) |
+| [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | — | — | — | — | ✅ | ✅ | ✅ | ✅ (API) |
+| [GOST](https://github.com/go-gost/gost) | Go / MIT | — | — | — | — | ✅ | ✅ | ✅ | ✅ |
 
-*Feature metadata is a snapshot from GitHub on 2026-12-31; full details and the
-reproducible microsocks harness are in [Performance](#performance) and
-[Comparison with Other SOCKS5 Servers](#comparison-with-other-socks5-servers).*
+✅ supported · ❌ not supported · — not benchmarked here · Auth = user/password authentication ·
+Dest. ACL = destination allow/deny policy (API = programmatic hook).
+
+Microsocks upload uses fixed-length sink acknowledgements (no half-close); Vena's same-protocol
+head-to-head run measured 12.79 / 12.29 Gbps. See [Performance](#performance) and
+[Comparison with Other SOCKS5 Servers](#comparison-with-other-socks5-servers).
 
 ## Table of Contents
 
-- [Performance and Comparison Snapshot](#performance-and-comparison-snapshot)
+- [Performance and Feature Comparison](#performance-and-feature-comparison)
 - [Overview](#overview)
 - [Features](#features)
 - [Architecture](#architecture)
@@ -84,53 +83,16 @@ Current status: **v0.1.0**, tested on Linux x86-64 with Blood 0.0.28. See
 
 ## Features
 
-### Protocol
-
-- RFC 1928 SOCKS5 no-authentication greeting and `CONNECT` command.
-- IPv4 (`ATYP=1`), domain name (`ATYP=3`), and IPv6 (`ATYP=4`) targets.
-- RFC reply codes for success, general failure, policy denial, unreachable network/host,
-  connection refused, timeout, unsupported command, and unsupported address type.
-- Partial greeting/request reads, pipelined greeting + request + payload, and payload bytes
-  arriving in the same TCP segment as the request.
-- TCP half-close propagation (`shutdown(SHUT_WR)`) with the opposite direction left open.
-- Explicit rejection of malformed greetings/requests, unsupported commands (`BIND`,
-  `UDP ASSOCIATE`), and unsupported address types.
-- IPv4 and IPv6 listeners; IPv6 listeners use `IPV6_V6ONLY`.
-
-### Networking and performance
-
-- Single-threaded `std.sys.Poll` event loop (epoll on Linux, kqueue on macOS, WSAPoll on
-  Windows through Blood's standard library).
-- Non-blocking upstream dials with `connect_start` / `connect_finish` and sequential fallback
-  across multiple resolved addresses.
-- Two dedicated DNS worker threads so blocking `getaddrinfo` calls do not stall the relay loop.
-- Per-direction stop-and-wait relay with bounded, lazily acquired, recycled buffers:
-  512-byte handshake buffers and 64 KiB relay buffers only while data is in flight.
-- Lazy idle-timeout rearming; timers are managed with Blood's `TimerHeap` and
-  `Poll.wait_timers`, avoiding timer-heap writes on every packet.
-- Reused event batch and buffer pools; after pool warm-up, relay chunks do not allocate
-  per-read/per-write buffers.
-- Listener backoff on persistent accept errors (for example `EMFILE`) instead of spinning on a
-  level-triggered descriptor.
-
-### Operations and configuration
-
-- Default loopback listener (`127.0.0.1:1080`); configurable IPv4/IPv6 listen address and port.
-- Concurrent connection limit (`--max-conns`).
-- Handshake, DNS+connect, and relay idle timeouts (`--handshake-timeout`, `--connect-timeout`,
-  `--idle-timeout`; `0` disables).
-- Approved-destination rules: wildcard, exact host, wildcard subdomain, IPv4/IPv6 CIDR, and
-  optional port restrictions (`--allow`, repeatable or comma-separated).
-- Fail-closed DNS filtering: when a hostname rule does not match but IP rules exist, only
-  resolved addresses matching an IP rule are dialed.
-
-### Verification and benchmarking
-
-- 21 Blood unit tests for wire parsing, reply encoding, CLI/config parsing, and allow rules.
-- 27 Python integration tests against the compiled binary covering protocol compliance,
-  malformed input, failure handling, allowlists, timeouts, IPv6, concurrency, and fd cleanup.
-- Native Blood load generator plus reproducible Python benchmark and microsocks comparison
-  harnesses.
+- ✅ RFC 1928 no-auth `CONNECT` for IPv4, IPv6, and domain names
+- ✅ Partial reads/writes, pipelined requests and payloads, TCP half-close forwarding
+- ✅ Malformed input rejection with RFC reply codes; `BIND`/UDP rejected with `0x07`
+- ✅ Default `127.0.0.1:1080`; IPv4 and IPv6 listeners (`IPV6_V6ONLY` on IPv6)
+- ✅ Single `std.sys.Poll` event loop; non-blocking dials with multi-address fallback
+- ✅ Two DNS worker threads; blocking `getaddrinfo` never stalls the relay loop
+- ✅ `--max-conns`, handshake/connect/idle timeouts, destination allowlist (`--allow`)
+- ✅ Bounded lazy-pooled buffers: 512 B handshake, 64 KiB relay per active direction
+- ✅ Generation-tagged poll tokens, listener error backoff, full fd/timer/buffer cleanup
+- ✅ 21 Blood unit tests + 27 Python integration tests; native Blood load generator
 
 ## Architecture
 
@@ -448,23 +410,9 @@ Methodology notes:
 
 ## Comparison with Other SOCKS5 Servers
 
-Project metadata below is a snapshot from GitHub on 2026-12-31 (stars approximate and changing);
-features are taken from each project's README/source at that time.
-
-| Project | Language / License | Stars* | Architecture | SOCKS5 scope | Auth | Destination controls / notes |
-|---|---|---|---:|---|---|---|---|
-| **Vena (this repo)** | Blood / MIT | new | Single `Poll` loop + 2 DNS worker threads; pooled bounded buffers | `CONNECT` | No-auth only | `--allow` host/subdomain/IPv4/IPv6 CIDR + port; resolved-IP filtering; max-conns; handshake/connect/idle timeouts |
-| [rofl0r/microsocks](https://github.com/rofl0r/microsocks) | C / MIT | ~2.3k | Thread per client, blocking `poll` relay | `CONNECT` | No-auth, user/pass, auth-once | Client-IP whitelist (`-w`); no destination allowlist; relay `-t` timeout; no half-close relay |
-| [heiher/hev-socks5-server](https://github.com/heiher/hev-socks5-server) | C / MIT | ~642 | Multi-worker C server, YAML config, C/Java/Kotlin APIs | `CONNECT`, `UDP ASSOCIATE`, extended `FWD UDP` | Multi-user auth file with live reload | Per-user connection limits (via firewall mark), bind address/interface, mark, TCP fastopen, timeouts |
-| [3proxy/3proxy](https://github.com/3proxy/3proxy) | C / custom BSD-style (also Apache-2.0/GPL/LGPL) | ~5.7k | Threaded multi-protocol proxy suite | `CONNECT`, `UDP ASSOCIATE`, `BIND` | User/pass, RADIUS, DNS-hostname/Windows auth | Rich ACL by user/source/destination IP/hostname/port/day/time, quotas, chaining, HTTP/FTP/SMTP/DNS/TLS/admin |
-| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | ~2.1k | Go library, goroutine per connection | `CONNECT` | No-auth, user/pass | Programmatic `Ruleset` filtering and custom resolver; no UDP/BIND |
-| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | ~621 | Go library, goroutine + buffer pools | `CONNECT`, `UDP ASSOCIATE` (BIND TODO) | No-auth, user/pass, optional user address limits | Programmatic filtering, custom resolver |
-| [dizda/fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | ~631 | Async Tokio client/server library | `CONNECT` + UDP | No-auth, user/pass, custom `AuthMethod` trait | Custom server handlers/routing; library with examples |
-| [go-gost/gost](https://github.com/go-gost/gost) (successor to [ginuerzh/gost](https://github.com/ginuerzh/gost)) | Go / MIT | ~8.1k active (~18.3k old repo) | Multi-protocol tunnel/proxy platform | SOCKS5 plus HTTP/HTTPS/SS/SNI/TLS/WS/gRPC tunnels | User/pass, TLS, routing/permission controls | Routing/bypass rules, load balancing, multi-level chains, DNS/TUN features |
-
-Dante (C, long-standing SOCKS server/client distributed from inet.no rather than a primary
-GitHub repository) is another mature reference point, but its daemon/config footprint is closer
-to 3proxy than to Vena.
+Feature support for other projects is summarized in the
+[top comparison table](#performance-and-feature-comparison). Only Vena and microsocks were
+benchmarked with this repository's harness; the detailed same-machine measurement follows.
 
 ### Head-to-head: Vena vs microsocks
 
