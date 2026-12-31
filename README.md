@@ -50,10 +50,6 @@ them. Vena's separate 7-run before/after run is in `bench/results-before.json`,
 download CPU cost on that run). Single-core results vary by roughly 5–10% run to run on this
 virtualized host; compare rows within the same harness run.
 
-**Performance highlight:** Vena's optimized download relay costs **143.4 proxy CPU-ms per GiB**
-in the cross-server benchmark (145.3 ms/GiB in the 7-run before/after run), down from
-**479.5 ms/GiB** baseline (**-70%**) while using only **27.8% of one core** at **16.53 Gbps**.
-
 ## Quick Start
 
 ### Download a prebuilt executable
