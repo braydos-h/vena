@@ -1,0 +1,165 @@
+{
+  "timestamp_utc": "2026-12-31T04:15:36.704582+00:00",
+  "system": {
+    "platform": "Linux-7.0.0-14-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "logical_cpus": 1,
+    "python": "3.14.4",
+    "blood": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)"
+  },
+  "binary": {
+    "path": "socks5",
+    "size_bytes": 440736
+  },
+  "idle": {
+    "rss_kb": 2220,
+    "fds": 6
+  },
+  "throughput": {
+    "size_bytes": 268435456,
+    "runs": {
+      "upload": [
+        {
+          "mode": "upload",
+          "bytes": 268435456,
+          "elapsed_ms": 186.18,
+          "gbps": 11.534,
+          "proxy_cpu_ms": 120.0,
+          "proxy_cpu_pct_one_core": 64.45,
+          "proxy_cpu_ms_per_gib": 480.0,
+          "proxy_hwm_kb": 2348
+        },
+        {
+          "mode": "upload",
+          "bytes": 268435456,
+          "elapsed_ms": 155.586,
+          "gbps": 13.803,
+          "proxy_cpu_ms": 100.0,
+          "proxy_cpu_pct_one_core": 64.27,
+          "proxy_cpu_ms_per_gib": 400.0,
+          "proxy_hwm_kb": 2328
+        },
+        {
+          "mode": "upload",
+          "bytes": 268435456,
+          "elapsed_ms": 178.21,
+          "gbps": 12.05,
+          "proxy_cpu_ms": 110.0,
+          "proxy_cpu_pct_one_core": 61.72,
+          "proxy_cpu_ms_per_gib": 440.0,
+          "proxy_hwm_kb": 2348
+        }
+      ],
+      "download": [
+        {
+          "mode": "download",
+          "bytes": 268435456,
+          "elapsed_ms": 159.092,
+          "gbps": 13.498,
+          "proxy_cpu_ms": 90.0,
+          "proxy_cpu_pct_one_core": 56.57,
+          "proxy_cpu_ms_per_gib": 360.0,
+          "proxy_hwm_kb": 2348
+        },
+        {
+          "mode": "download",
+          "bytes": 268435456,
+          "elapsed_ms": 168.054,
+          "gbps": 12.778,
+          "proxy_cpu_ms": 110.0,
+          "proxy_cpu_pct_one_core": 65.45,
+          "proxy_cpu_ms_per_gib": 440.0,
+          "proxy_hwm_kb": 2324
+        },
+        {
+          "mode": "download",
+          "bytes": 268435456,
+          "elapsed_ms": 164.567,
+          "gbps": 13.049,
+          "proxy_cpu_ms": 100.0,
+          "proxy_cpu_pct_one_core": 60.77,
+          "proxy_cpu_ms_per_gib": 400.0,
+          "proxy_hwm_kb": 2348
+        }
+      ]
+    },
+    "summary": {
+      "upload": {
+        "mean_gbps": 12.462,
+        "max_gbps": 13.803,
+        "min_gbps": 11.534,
+        "aggregate_gbps": 12.39,
+        "proxy_cpu_pct_one_core": 63.46,
+        "proxy_cpu_ms_per_gib": 440.0,
+        "peak_rss_kb": 2348
+      },
+      "download": {
+        "mean_gbps": 13.108,
+        "max_gbps": 13.498,
+        "min_gbps": 12.778,
+        "aggregate_gbps": 13.102,
+        "proxy_cpu_pct_one_core": 61.01,
+        "proxy_cpu_ms_per_gib": 400.0,
+        "peak_rss_kb": 2348
+      }
+    }
+  },
+  "parallel_upload_4": {
+    "streams": 4,
+    "bytes_per_stream": 67108864,
+    "total_bytes": 268435456,
+    "wall_ms": 191.315,
+    "aggregate_gbps": 11.489,
+    "proxy_cpu_pct_one_core": 53.5
+  },
+  "latency": {
+    "socks_connect": {
+      "mean_us": 245.75,
+      "median_us": 240.82,
+      "p95_us": 287.96,
+      "p99_us": 309.45,
+      "min_us": 141.96,
+      "direct_tcp_mean_us": 52.16,
+      "proxy_added_mean_us": 193.58,
+      "iterations": 200
+    },
+    "tunnel_echo_rtt": {
+      "mean_us": 49.76,
+      "median_us": 49.16,
+      "p95_us": 59.54,
+      "p99_us": 70.09,
+      "min_us": 41.69,
+      "payload_bytes": 64,
+      "iterations": 400
+    }
+  },
+  "capacity": {
+    "requested": 1000,
+    "established": 1000,
+    "failed": 0,
+    "elapsed_ms": 178.5,
+    "conns_per_second": 5602.7,
+    "peak_rss_kb": 3644,
+    "peak_hwm_kb": 3644,
+    "idle_rss_kb": 2216,
+    "memory_per_conn_kib": 1.43,
+    "fds_idle": 6,
+    "fds_peak": 2006,
+    "fds_after_close": 6,
+    "rss_after_close_kb": 3716,
+    "cleanup_leak": false
+  },
+  "soak": {
+    "workers": 4,
+    "duration_s": 5.0,
+    "operations": 32007,
+    "operations_per_second": 6400.7,
+    "errors": 0,
+    "alive": true,
+    "fds_before": 6,
+    "fds_after": 6,
+    "fd_leak": false,
+    "idle_rss_kb": 2200,
+    "rss_after_kb": 2280
+  }
+}

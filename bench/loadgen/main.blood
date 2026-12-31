@@ -1,0 +1,236 @@
+/// Native blocking TCP load generator and target services for the benchmark suite.
+namespace loadgen
+
+const IO_CHUNK: u64 = 262_144
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: loadgen sink <host> <port> [bytes] | source <host> <port> <bytes> | client <proxy-host> <proxy-port> <target-host> <target-port> <upload|upload-fixed|download> <bytes>")
+    2
+}
+
+priv fn parse_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.parse_ip(host, port)?
+}
+
+priv fn listen_addr(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sa = parse_addr(host, port)?
+    let opts = std.sys.ListenOptions { backlog: 128 }
+    let fd = std.sys.Net.listen(sa, opts)?
+    let actual: u16 = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    std.sys.Stdio.eprintln("ready $actual")
+    fd
+}
+
+priv fn recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, n: u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    buf.clear()
+    while buf.len() < n {
+        let want: u64 = n - buf.len()
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, want)?
+        if got == 0 {
+            fail std.Malformed { at: buf.len() }
+        }
+    }
+}
+
+priv fn parse_u64_arg(text: str) -> u64 fails { std.Malformed } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { at: _ } => fail std.Malformed { at: 0 },
+        std.Overflow {} => fail std.Malformed { at: 1 },
+    }
+}
+
+priv fn sink(host: str, port: u16, expected: u64) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let listener = listen_addr(host, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.with_capacity(IO_CHUNK)
+    let total: u64 = 0
+    loop {
+        if expected > 0 && total >= expected {
+            break
+        }
+        let want: u64 = if expected > 0 {
+            let rem: u64 = expected - total
+            if rem < IO_CHUNK { rem } else { IO_CHUNK }
+        } else {
+            IO_CHUNK
+        }
+        let n: u64 = std.sys.Net.recv_upto(conn, mut buf, want)?
+        if n == 0 {
+            break
+        }
+        total += buf.len()
+        buf.clear()
+    }
+    let ack = std.bytes.Bytes.with_capacity(8)
+    ack.push_u64_be(total)
+    std.sys.Net.send(conn, ack.view_of())?
+    std.sys.Stdio.eprintln("total $total")
+    0
+}
+
+priv fn source(host: str, port: u16, total: u64) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let listener = listen_addr(host, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.with_capacity(IO_CHUNK)
+    buf.resize(IO_CHUNK, 0x5a)
+    let sent: u64 = 0
+    while sent < total {
+        let rem: u64 = total - sent
+        let n: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+        std.sys.Net.send(conn, buf.view_of()[0..n])?
+        sent += n
+    }
+    std.sys.Net.shutdown_write(conn) ?? ()
+    0
+}
+
+priv fn build_request(mut out: std.bytes.Bytes, host: str, port: u16) {
+    out.push_byte(5)
+    out.push_byte(1)
+    out.push_byte(0)
+    let maybe_v4: Result<std.sys.Ipv4Addr, std.Malformed> = try {
+        .Ok(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        err => .Err(err),
+    }
+    match maybe_v4 {
+        .Ok(ip) => {
+            out.push_byte(1)
+            let octets: [u8; 4] = ip.octets()
+            out.push_bytes(octets)
+            out.push_u16_be(port)
+            return
+        },
+        .Err(_) => (),
+    }
+    let maybe_v6: Result<std.sys.Ipv6Addr, std.Malformed> = try {
+        .Ok(std.sys.Ipv6Addr.parse(host)?)
+    } catch {
+        err => .Err(err),
+    }
+    match maybe_v6 {
+        .Ok(ip) => {
+            out.push_byte(4)
+            let octets: [u8; 16] = ip.octets()
+            out.push_bytes(octets)
+            out.push_u16_be(port)
+            return
+        },
+        .Err(_) => (),
+    }
+    out.push_byte(3)
+    out.push_byte(host.len().to_u8())
+    out.push_str(host)
+    out.push_u16_be(port)
+}
+
+priv fn client(proxy_host: str, proxy_port: u16, target_host: str, target_port: u16, upload: bool, fixed_upload: bool, total: u64) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let proxy_addr = parse_addr(proxy_host, proxy_port)?
+    let fd = std.sys.Net.connect(proxy_addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let small = std.bytes.Bytes.with_capacity(320)
+    small.push_bytes([5u8, 1, 0])
+    std.sys.Net.send(fd, small.view_of())?
+    recv_exact(fd, mut small, 2)?
+    if small.byte(0) != 5 || small.byte(1) != 0 {
+        fail std.Malformed { at: 1 }
+    }
+    small.clear()
+    build_request(mut small, target_host, target_port)
+    let started: u64 = std.sys.Clock.now()
+    std.sys.Net.send(fd, small.view_of())?
+    recv_exact(fd, mut small, 10)?
+    if small.byte(0) != 5 || small.byte(1) != 0 {
+        fail std.Malformed { at: 2 }
+    }
+    let data = std.bytes.Bytes.with_capacity(IO_CHUNK)
+    if upload {
+        data.resize(IO_CHUNK, 0x5a)
+        let sent: u64 = 0
+        while sent < total {
+            let rem: u64 = total - sent
+            let n: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+            std.sys.Net.send(fd, data.view_of()[0..n])?
+            sent += n
+        }
+        if !fixed_upload {
+            std.sys.Net.shutdown_write(fd) ?? ()
+        }
+        recv_exact(fd, mut small, 8)?
+        let ack: u64 = std.bytes.load_u64_be(small.view_of(), 0)
+        if ack != total {
+            fail std.Malformed { at: 3 }
+        }
+    } else {
+        let got_total: u64 = 0
+        loop {
+            if got_total >= total {
+                break
+            }
+            let rem: u64 = total - got_total
+            let want: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+            data.clear()
+            let got: u64 = std.sys.Net.recv_upto(fd, mut data, want)?
+            if got == 0 {
+                fail std.Malformed { at: 4 }
+            }
+            got_total += got
+        }
+    }
+    let elapsed: u64 = std.sys.Clock.now() - started
+    let mode: str = if upload { if fixed_upload { "upload-fixed" } else { "upload" } } else { "download" }
+    std.sys.Stdio.write_out("ok mode=$mode bytes=$total ns=$elapsed\n") ?? ()
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        return usage()
+    }
+    let result: Result<u8, std.Malformed> = try {
+        let mode: str = args[0]
+        if mode == "sink" {
+            let port: u16 = parse_u64_arg(args[2])?.to_u16()
+            let expected: u64 = if args.len() >= 4 { parse_u64_arg(args[3])? } else { 0u64 }
+            .Ok(sink(args[1], port, expected)?)
+        } else if mode == "source" && args.len() >= 4 {
+            let port: u16 = parse_u64_arg(args[2])?.to_u16()
+            let total: u64 = parse_u64_arg(args[3])?
+            .Ok(source(args[1], port, total)?)
+        } else if mode == "client" && args.len() >= 7 {
+            let proxy_port: u16 = parse_u64_arg(args[2])?.to_u16()
+            let target_port: u16 = parse_u64_arg(args[4])?.to_u16()
+            let upload: bool = args[5] == "upload" || args[5] == "upload-fixed"
+            let fixed: bool = args[5] == "upload-fixed"
+            let total: u64 = parse_u64_arg(args[6])?
+            .Ok(client(args[1], proxy_port, args[3], target_port, upload, fixed, total)?)
+        } else {
+            .Ok(usage())
+        }
+    } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0 }),
+        std.sys.IoError { .. } => .Err(std.Malformed { at: 1 }),
+    }
+    match result {
+        .Ok(code) => code,
+        .Err(err) => {
+            let _ = err
+            std.sys.Stdio.eprintln("loadgen: failed")
+            1
+        },
+    }
+}

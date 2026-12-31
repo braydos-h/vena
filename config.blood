@@ -1,0 +1,513 @@
+/// Command-line configuration and approved-destination rules for the SOCKS5 proxy.
+/// Pure parsing (no I/O, no ambient services) so every rule can be unit tested.
+namespace socks5
+
+pub const DEFAULT_PORT: u16 = 1080
+pub const DEFAULT_MAX_CONNECTIONS: u64 = 1024
+pub const MAX_CONNECTIONS_LIMIT: u64 = 1_000_000
+pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300
+pub const NS_PER_SECOND: u64 = 1_000_000_000
+
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq)
+pub enum ConfigAction {
+    Run
+    Help
+    Version
+}
+
+/// One `--allow` rule. A list with zero rules allows every destination.
+pub struct AllowRule {
+    pub port: Option<u16>
+    pub kind: AllowKind
+}
+
+pub enum AllowKind {
+    Any
+    Host { name: str, suffix: bool }
+    V4 { base: u32, prefix: u8 }
+    V6 { hi: u64, lo: u64, prefix: u8 }
+}
+
+pub struct AllowList {
+    pub rules: Vec<AllowRule>
+    pub has_ip_rules: bool
+}
+
+pub struct Config {
+    pub action: ConfigAction
+    pub listen_ip: std.sys.IpAddr
+    pub port: u16
+    pub max_connections: u64
+    pub handshake_timeout_ns: u64
+    pub connect_timeout_ns: u64
+    pub idle_timeout_ns: u64
+    pub allow: AllowList
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        action: .Run,
+        listen_ip: .V4(std.sys.Ipv4Addr.LOCALHOST),
+        port: DEFAULT_PORT,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        handshake_timeout_ns: DEFAULT_HANDSHAKE_TIMEOUT_SECS * NS_PER_SECOND,
+        connect_timeout_ns: DEFAULT_CONNECT_TIMEOUT_SECS * NS_PER_SECOND,
+        idle_timeout_ns: DEFAULT_IDLE_TIMEOUT_SECS * NS_PER_SECOND,
+        allow: AllowList.empty(),
+    }
+}
+
+pub fn AllowList.empty() -> AllowList {
+    AllowList { rules: Vec.new<AllowRule>(), has_ip_rules: false }
+}
+
+pub fn AllowList.push_rule(mut a: AllowList, move rule: AllowRule) {
+    match rule.kind {
+        .V4 { .. } => a.has_ip_rules = true,
+        .V6 { .. } => a.has_ip_rules = true,
+        _ => (),
+    }
+    a.rules.push(move rule)
+}
+
+priv fn config_error(move message: str) -> ConfigError {
+    ConfigError { message }
+}
+
+priv fn parse_u64_value(field: str, text: str) -> u64 fails { ConfigError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail config_error("$field must be an unsigned integer"),
+        std.Overflow {} => fail config_error("$field is too large"),
+    }
+}
+
+priv fn parse_port_value(text: str) -> u16 fails { ConfigError } {
+    let n: u64 = parse_u64_value("port", text)?
+    if n == 0 || n > 65535 {
+        fail config_error("port must be 1..65535")
+    }
+    n.to_u16()
+}
+
+priv fn parse_listen_port(text: str) -> u16 fails { ConfigError } {
+    let n: u64 = parse_u64_value("port", text)?
+    if n > 65535 {
+        fail config_error("port must be 0..65535")
+    }
+    n.to_u16()
+}
+
+priv fn parse_timeout_seconds(field: str, text: str) -> u64 fails { ConfigError } {
+    let secs: u64 = parse_u64_value(field, text)?
+    if secs > 1_000_000_000 {
+        fail config_error("$field is too large")
+    }
+    secs * NS_PER_SECOND
+}
+
+priv fn parse_prefix(text: str, max: u8) -> u8 fails { ConfigError } {
+    let n: u64 = parse_u64_value("prefix length", text)?
+    if n > max.to_u64() {
+        fail config_error("prefix length must be 0..${max.to_u64()}")
+    }
+    n.to_u8()
+}
+
+priv fn last_colon(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ':' {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn valid_domain_rule(name: str) -> bool {
+    if name.len() == 0 || name.len() > 253 {
+        return false
+    }
+    if name.byte(0) == '.' || name.byte(name.len() - 1) == '.' {
+        return false
+    }
+    let prev_dot: bool = false
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b <= ' ' || b >= 127 {
+            return false
+        }
+        if b == '/' || b == ':' || b == '[' || b == ']' || b == '*' || b == '@' || b == '?' || b == '#' {
+            return false
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+/// Parses one rule: `*`, `host`, `*.domain`, `ipv4[/prefix]`, `[ipv6][/prefix]`, each with an
+/// optional `:port` suffix (`*:443`, `example.com:443`, `10.0.0.0/8:443`, `[::1]:1080`).
+priv fn parse_allow_rule(text: str) -> AllowRule fails { ConfigError } {
+    let s: str = text.trim()
+    if s.len() == 0 {
+        fail config_error("empty --allow rule")
+    }
+    if s.byte(0) == '[' {
+        let close: u64 = std.bytes.find_byte(s, 1, s.len(), ']')
+        if close == s.len() {
+            fail config_error("unterminated IPv6 rule: $s")
+        }
+        let inner: str = s[1..close]
+        let ip: std.sys.Ipv6Addr = try {
+            std.sys.Ipv6Addr.parse(inner)?
+        } catch {
+            std.Malformed { .. } => fail config_error("invalid IPv6 address in rule: $s"),
+        }
+        let rest: str = s[close + 1..]
+        let prefix: u8 = 128
+        let port: Option<u16> = .None
+        if rest.len() > 0 && rest.byte(0) == '/' {
+            let colon: u64 = std.bytes.find_byte(rest, 1, rest.len(), ':')
+            let ptext: str = rest[1..colon]
+            prefix = parse_prefix(ptext, 128)?
+            if colon < rest.len() {
+                port = .Some(parse_port_value(rest[colon + 1..])?)
+            }
+        } else if rest.len() > 0 && rest.byte(0) == ':' {
+            port = .Some(parse_port_value(rest[1..])?)
+        } else if rest.len() > 0 {
+            fail config_error("unexpected text after IPv6 rule: $s")
+        }
+        return AllowRule { port, kind: .V6 { hi: ip.hi, lo: ip.lo, prefix } }
+    }
+    let body: str = s
+    let port: Option<u16> = .None
+    if last_colon(s) is .Some(idx) {
+        let before: str = s[0..idx]
+        if std.bytes.find_byte(before, 0, before.len(), ':') < before.len() {
+            fail config_error("IPv6 rules must use [address] brackets: $s")
+        }
+        port = .Some(parse_port_value(s[idx + 1..])?)
+        body = before
+    }
+    if body.len() == 0 {
+        fail config_error("missing host in rule: $s")
+    }
+    if body == "*" {
+        return AllowRule { port, kind: .Any }
+    }
+    if body.len() > 2 && body.byte(0) == '*' && body.byte(1) == '.' {
+        let name: str = body[2..].clone()
+        if !valid_domain_rule(name) {
+            fail config_error("invalid domain rule: $s")
+        }
+        return AllowRule { port, kind: .Host { name: std.text.ascii_lower_str(name), suffix: true } }
+    }
+    let slash: u64 = std.bytes.find_byte(body, 0, body.len(), '/')
+    if slash < body.len() {
+        let ip_text: str = body[0..slash]
+        let prefix_text: str = body[slash + 1..]
+        if ip_text.len() == 0 || prefix_text.len() == 0 {
+            fail config_error("invalid IPv4 CIDR rule: $s")
+        }
+        let ip: std.sys.Ipv4Addr = try {
+            std.sys.Ipv4Addr.parse(ip_text)?
+        } catch {
+            std.Malformed { .. } => fail config_error("invalid IPv4 CIDR rule: $s"),
+        }
+        let prefix: u8 = parse_prefix(prefix_text, 32)?
+        return AllowRule { port, kind: .V4 { base: ip.bits(), prefix } }
+    }
+    let maybe_v4: Result<std.sys.Ipv4Addr, std.Malformed> = try {
+        .Ok(std.sys.Ipv4Addr.parse(body)?)
+    } catch {
+        err => .Err(err),
+    }
+    if maybe_v4 is .Ok(ip) {
+        return AllowRule { port, kind: .V4 { base: ip.bits(), prefix: 32 } }
+    }
+    if !valid_domain_rule(body) {
+        fail config_error("invalid host or address rule: $s")
+    }
+    let owned_body: str = body.clone()
+    let lowered: str = std.text.ascii_lower_str(owned_body)
+    let fixed: str = lowered.clone()
+    AllowRule { port, kind: .Host { name: fixed, suffix: false } }
+}
+
+priv fn AllowList.add_values(mut allow: AllowList, raw: str) fails { ConfigError } {
+    for piece in raw.split(",") {
+        if piece.trim().len() == 0 {
+            fail config_error("empty rule in --allow list")
+        }
+        allow.push_rule(parse_allow_rule(piece)?)
+    }
+}
+
+priv fn parse_listen_ip(text: str) -> std.sys.IpAddr fails { ConfigError } {
+    if text == "localhost" {
+        return .V4(std.sys.Ipv4Addr.LOCALHOST)
+    }
+    try {
+        std.sys.IpAddr.parse(text)?
+    } catch {
+        std.Malformed { .. } => fail config_error("--listen expects an IPv4 or IPv6 address: $text"),
+    }
+}
+
+priv fn parse_bounded_count(field: str, text: str, lo: u64, hi: u64) -> u64 fails { ConfigError } {
+    let n: u64 = parse_u64_value(field, text)?
+    if n < lo || n > hi {
+        fail config_error("$field must be in $lo..$hi")
+    }
+    n
+}
+
+/// Parses argv (without the program name). Supports `--flag value` and `--flag=value`.
+pub fn parse_args(args: [str]) -> Config fails { ConfigError } {
+    let cfg = Config.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            cfg.action = .Help
+            return cfg
+        }
+        if a == "--version" {
+            cfg.action = .Version
+            return cfg
+        }
+        if a.starts_with("--listen=") {
+            cfg.listen_ip = parse_listen_ip(a[9..])?
+            i += 1
+            continue
+        }
+        if a == "--listen" || a == "-l" {
+            if i + 1 >= args.len() {
+                fail config_error("--listen needs a value")
+            }
+            cfg.listen_ip = parse_listen_ip(args[i + 1])?
+            i += 2
+            continue
+        }
+        if a.starts_with("--port=") {
+            cfg.port = parse_listen_port(a[7..])?
+            i += 1
+            continue
+        }
+        if a == "--port" || a == "-p" {
+            if i + 1 >= args.len() {
+                fail config_error("--port needs a value")
+            }
+            cfg.port = parse_listen_port(args[i + 1])?
+            i += 2
+            continue
+        }
+        if a.starts_with("--max-conns=") {
+            cfg.max_connections = parse_bounded_count("--max-conns", a[12..], 1, MAX_CONNECTIONS_LIMIT)?
+            i += 1
+            continue
+        }
+        if a == "--max-conns" {
+            if i + 1 >= args.len() {
+                fail config_error("--max-conns needs a value")
+            }
+            cfg.max_connections = parse_bounded_count("--max-conns", args[i + 1], 1, MAX_CONNECTIONS_LIMIT)?
+            i += 2
+            continue
+        }
+        if a.starts_with("--handshake-timeout=") {
+            cfg.handshake_timeout_ns = parse_timeout_seconds("--handshake-timeout", a[20..])?
+            i += 1
+            continue
+        }
+        if a == "--handshake-timeout" {
+            if i + 1 >= args.len() {
+                fail config_error("--handshake-timeout needs a value")
+            }
+            cfg.handshake_timeout_ns = parse_timeout_seconds("--handshake-timeout", args[i + 1])?
+            i += 2
+            continue
+        }
+        if a.starts_with("--connect-timeout=") {
+            cfg.connect_timeout_ns = parse_timeout_seconds("--connect-timeout", a[18..])?
+            i += 1
+            continue
+        }
+        if a == "--connect-timeout" {
+            if i + 1 >= args.len() {
+                fail config_error("--connect-timeout needs a value")
+            }
+            cfg.connect_timeout_ns = parse_timeout_seconds("--connect-timeout", args[i + 1])?
+            i += 2
+            continue
+        }
+        if a.starts_with("--idle-timeout=") {
+            cfg.idle_timeout_ns = parse_timeout_seconds("--idle-timeout", a[15..])?
+            i += 1
+            continue
+        }
+        if a == "--idle-timeout" {
+            if i + 1 >= args.len() {
+                fail config_error("--idle-timeout needs a value")
+            }
+            cfg.idle_timeout_ns = parse_timeout_seconds("--idle-timeout", args[i + 1])?
+            i += 2
+            continue
+        }
+        if a.starts_with("--allow=") {
+            cfg.allow.add_values(a[8..])?
+            i += 1
+            continue
+        }
+        if a == "--allow" {
+            if i + 1 >= args.len() {
+                fail config_error("--allow needs a value")
+            }
+            cfg.allow.add_values(args[i + 1])?
+            i += 2
+            continue
+        }
+        fail config_error("unknown option: $a")
+    }
+    cfg
+}
+
+/// Case-insensitive ASCII equality between a request byte at `start..` and a lowercased name.
+priv fn host_suffix_eq_ci(host: str, start: u64, lower_name: str) -> bool {
+    if host.len() - start != lower_name.len() {
+        return false
+    }
+    for i in 0..lower_name.len() {
+        if std.text.ascii_lower(host.byte(start + i)) != lower_name.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_eq_ci(host: str, lower_name: str) -> bool {
+    host.len() == lower_name.len() && host_suffix_eq_ci(host, 0, lower_name)
+}
+
+priv fn v4_matches(base: u32, prefix: u8, ip: u32) -> bool {
+    let p: u32 = prefix.to_u32()
+    if p == 0 {
+        return true
+    }
+    let shift: u32 = 32 - p
+    (base >> shift) == (ip >> shift)
+}
+
+priv fn v6_matches(base_hi: u64, base_lo: u64, prefix: u8, ip_hi: u64, ip_lo: u64) -> bool {
+    let p: u32 = prefix.to_u32()
+    if p == 0 {
+        return true
+    }
+    if p < 64 {
+        let shift: u32 = 64 - p
+        (base_hi >> shift) == (ip_hi >> shift)
+    } else if p == 64 {
+        base_hi == ip_hi
+    } else {
+        let shift: u32 = 128 - p
+        base_hi == ip_hi && (base_lo >> shift) == (ip_lo >> shift)
+    }
+}
+
+/// Whether a rule's optional port accepts `port`.
+priv fn port_matches(rule: AllowRule, port: u16) -> bool {
+    match rule.port {
+        .None => true,
+        .Some(p) => p == port,
+    }
+}
+
+/// Whether the request names a literal IP address permitted by the rules.
+pub fn AllowList.allows_ip(a: AllowList, ip: std.sys.IpAddr, port: u16) -> bool {
+    if a.rules.len() == 0 {
+        return true
+    }
+    for i in 0..a.rules.len() {
+        let rule: AllowRule = a.rules[i]
+        if !port_matches(rule, port) {
+            continue
+        }
+        match (rule.kind, ip) {
+            (.Any, _) => return true,
+            (.V4 { base, prefix }, .V4(v4)) => if v4_matches(base, prefix, v4.bits()) { return true },
+            (.V6 { hi, lo, prefix }, .V6(v6)) => if v6_matches(hi, lo, prefix, v6.hi, v6.lo) { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether a requested domain name is permitted by name rules (without resolving it).
+pub fn AllowList.allows_domain_name(a: AllowList, host: str, port: u16) -> bool {
+    if a.rules.len() == 0 {
+        return true
+    }
+    for i in 0..a.rules.len() {
+        let rule: AllowRule = a.rules[i]
+        if !port_matches(rule, port) {
+            continue
+        }
+        match rule.kind {
+            .Any => return true,
+            .Host { name, suffix } => {
+                if suffix {
+                    if host.len() > name.len() + 1 {
+                        let start: u64 = host.len() - (name.len() + 1)
+                        if host.byte(start) == '.' && host_suffix_eq_ci(host, start + 1, name) {
+                            return true
+                        }
+                    }
+                } else if host_eq_ci(host, name) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn help_text() -> str {
+    """
+socks5 - SOCKS5 CONNECT proxy (RFC 1928)
+
+Usage: socks5 [options]
+
+Options:
+  -l, --listen ADDR          Listen address (IPv4/IPv6, default 127.0.0.1)
+  -p, --port PORT            Listen port (default 1080; 0 picks a free port)
+      --max-conns N          Concurrent connection limit (default 1024)
+      --handshake-timeout S  Greeting/request timeout in seconds, 0 disables (default 10)
+      --connect-timeout S    DNS + upstream connect timeout in seconds, 0 disables (default 10)
+      --idle-timeout S       Relay idle timeout in seconds, 0 disables (default 300)
+      --allow RULE           Approved destination; repeatable or comma-separated
+                             RULE: * | host | *.domain | ipv4[/bits] | [ipv6][/bits]
+                                   with optional :port (e.g. *.example.com:443)
+                             No --allow means every destination is allowed.
+  -h, --help                 Show this help
+      --version              Show version
+"""
+}

@@ -1,0 +1,313 @@
+{
+  "timestamp_utc": "2026-12-31T04:20:36.329536+00:00",
+  "transfer_bytes": 268435456,
+  "runs": 5,
+  "proxies": {
+    "blood_socks5": {
+      "name": "blood_socks5",
+      "binary_size_bytes": 440736,
+      "idle": {
+        "rss_kb": 2220,
+        "fds": 6
+      },
+      "throughput": {
+        "upload-fixed": {
+          "runs": [
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 204.525,
+              "gbps": 10.5,
+              "proxy_cpu_ms": 130.0,
+              "proxy_cpu_pct_one_core": 63.56,
+              "rss_peak_kb": 2344
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 157.583,
+              "gbps": 13.628,
+              "proxy_cpu_ms": 100.0,
+              "proxy_cpu_pct_one_core": 63.46,
+              "rss_peak_kb": 2348
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 152.314,
+              "gbps": 14.099,
+              "proxy_cpu_ms": 100.0,
+              "proxy_cpu_pct_one_core": 65.65,
+              "rss_peak_kb": 2348
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 180.454,
+              "gbps": 11.9,
+              "proxy_cpu_ms": 110.0,
+              "proxy_cpu_pct_one_core": 60.96,
+              "rss_peak_kb": 2336
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 155.336,
+              "gbps": 13.825,
+              "proxy_cpu_ms": 100.0,
+              "proxy_cpu_pct_one_core": 64.38,
+              "rss_peak_kb": 2280
+            }
+          ],
+          "mean_gbps": 12.79,
+          "min_gbps": 10.5,
+          "max_gbps": 14.099,
+          "proxy_cpu_pct_one_core": 63.51
+        },
+        "download": {
+          "runs": [
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 164.426,
+              "gbps": 13.06,
+              "proxy_cpu_ms": 110.0,
+              "proxy_cpu_pct_one_core": 66.9,
+              "rss_peak_kb": 2344
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 181.644,
+              "gbps": 11.822,
+              "proxy_cpu_ms": 120.0,
+              "proxy_cpu_pct_one_core": 66.06,
+              "rss_peak_kb": 2340
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 175.999,
+              "gbps": 12.202,
+              "proxy_cpu_ms": 110.0,
+              "proxy_cpu_pct_one_core": 62.5,
+              "rss_peak_kb": 2344
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 176.483,
+              "gbps": 12.168,
+              "proxy_cpu_ms": 110.0,
+              "proxy_cpu_pct_one_core": 62.33,
+              "rss_peak_kb": 2324
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 176.256,
+              "gbps": 12.184,
+              "proxy_cpu_ms": 110.0,
+              "proxy_cpu_pct_one_core": 62.41,
+              "rss_peak_kb": 2348
+            }
+          ],
+          "mean_gbps": 12.287,
+          "min_gbps": 11.822,
+          "max_gbps": 13.06,
+          "proxy_cpu_pct_one_core": 64.01
+        }
+      },
+      "latency": {
+        "socks_connect": {
+          "mean_us": 260.29,
+          "median_us": 252.48,
+          "p95_us": 304.63,
+          "p99_us": 327.42,
+          "min_us": 147.05,
+          "direct_tcp_mean_us": 53.49,
+          "proxy_added_mean_us": 206.8,
+          "iterations": 200
+        },
+        "tunnel_echo_rtt": {
+          "mean_us": 50.93,
+          "median_us": 50.08,
+          "p95_us": 64.54,
+          "p99_us": 76.95,
+          "min_us": 42.65,
+          "payload_bytes": 64,
+          "iterations": 400
+        }
+      },
+      "capacity": {
+        "requested": 1000,
+        "established": 1000,
+        "failed": 0,
+        "elapsed_ms": 185.4,
+        "conns_per_second": 5394.4,
+        "peak_rss_kb": 3648,
+        "peak_hwm_kb": 3648,
+        "idle_rss_kb": 2220,
+        "memory_per_conn_kib": 1.43,
+        "fds_idle": 6,
+        "fds_peak": 2006,
+        "fds_after_close": 6,
+        "rss_after_close_kb": 3720,
+        "cleanup_leak": false
+      }
+    },
+    "microsocks": {
+      "name": "microsocks",
+      "binary_size_bytes": 23040,
+      "idle": {
+        "rss_kb": 2028,
+        "fds": 4
+      },
+      "throughput": {
+        "upload-fixed": {
+          "runs": [
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 244.293,
+              "gbps": 8.791,
+              "proxy_cpu_ms": 160.0,
+              "proxy_cpu_pct_one_core": 65.5,
+              "rss_peak_kb": 2064
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 257.941,
+              "gbps": 8.325,
+              "proxy_cpu_ms": 140.0,
+              "proxy_cpu_pct_one_core": 54.28,
+              "rss_peak_kb": 2056
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 305.012,
+              "gbps": 7.041,
+              "proxy_cpu_ms": 180.0,
+              "proxy_cpu_pct_one_core": 59.01,
+              "rss_peak_kb": 2056
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 266.86,
+              "gbps": 8.047,
+              "proxy_cpu_ms": 180.0,
+              "proxy_cpu_pct_one_core": 67.45,
+              "rss_peak_kb": 2056
+            },
+            {
+              "mode": "upload-fixed",
+              "bytes": 268435456,
+              "elapsed_ms": 300.96,
+              "gbps": 7.135,
+              "proxy_cpu_ms": 180.0,
+              "proxy_cpu_pct_one_core": 59.81,
+              "rss_peak_kb": 2060
+            }
+          ],
+          "mean_gbps": 7.868,
+          "min_gbps": 7.041,
+          "max_gbps": 8.791,
+          "proxy_cpu_pct_one_core": 61.09
+        },
+        "download": {
+          "runs": [
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 206.133,
+              "gbps": 10.418,
+              "proxy_cpu_ms": 150.0,
+              "proxy_cpu_pct_one_core": 72.77,
+              "rss_peak_kb": 2060
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 215.412,
+              "gbps": 9.969,
+              "proxy_cpu_ms": 150.0,
+              "proxy_cpu_pct_one_core": 69.63,
+              "rss_peak_kb": 2064
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 235.958,
+              "gbps": 9.101,
+              "proxy_cpu_ms": 180.0,
+              "proxy_cpu_pct_one_core": 76.28,
+              "rss_peak_kb": 2064
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 212.74,
+              "gbps": 10.094,
+              "proxy_cpu_ms": 150.0,
+              "proxy_cpu_pct_one_core": 70.51,
+              "rss_peak_kb": 2064
+            },
+            {
+              "mode": "download",
+              "bytes": 268435456,
+              "elapsed_ms": 216.549,
+              "gbps": 9.917,
+              "proxy_cpu_ms": 160.0,
+              "proxy_cpu_pct_one_core": 73.89,
+              "rss_peak_kb": 2064
+            }
+          ],
+          "mean_gbps": 9.9,
+          "min_gbps": 9.101,
+          "max_gbps": 10.418,
+          "proxy_cpu_pct_one_core": 72.69
+        }
+      },
+      "latency": {
+        "socks_connect": {
+          "mean_us": 276.61,
+          "median_us": 275.8,
+          "p95_us": 346.06,
+          "p99_us": 370.64,
+          "min_us": 147.79,
+          "direct_tcp_mean_us": 65.76,
+          "proxy_added_mean_us": 210.85,
+          "iterations": 200
+        },
+        "tunnel_echo_rtt": {
+          "mean_us": 52.6,
+          "median_us": 42.05,
+          "p95_us": 65.34,
+          "p99_us": 90.28,
+          "min_us": 38.18,
+          "payload_bytes": 64,
+          "iterations": 400
+        }
+      },
+      "capacity": {
+        "requested": 1000,
+        "established": 1000,
+        "failed": 0,
+        "elapsed_ms": 219.2,
+        "conns_per_second": 4561.4,
+        "peak_rss_kb": 19228,
+        "peak_hwm_kb": 19228,
+        "idle_rss_kb": 1952,
+        "memory_per_conn_kib": 17.28,
+        "fds_idle": 4,
+        "fds_peak": 2004,
+        "fds_after_close": 4,
+        "rss_after_close_kb": 15228,
+        "cleanup_leak": false
+      }
+    }
+  }
+}

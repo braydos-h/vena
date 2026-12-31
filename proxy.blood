@@ -1,0 +1,1246 @@
+/// Single-threaded non-blocking SOCKS5 server on std.sys.Poll (epoll/kqueue/WSAPoll).
+/// One event loop owns every socket; per-direction relay buffers are fixed-size and recycled
+/// through two pools, so steady-state relaying allocates nothing.
+namespace socks5
+
+/// Listener token (connection tokens always have a non-zero generation in the high word).
+const LISTENER_TOKEN_RAW: u64 = 1
+/// Waker token for DNS worker completion notifications (high word 0xfffffffd, outside timers).
+const WAKE_TOKEN_RAW: u64 = 18_446_744_069_414_584_321
+/// Small handshake buffers: enough for any greeting (257 bytes) or request (262 bytes) plus
+/// pipelined payload, while keeping idle half-open connections cheap.
+const SMALL_BUFFER_BYTES: u64 = 512
+/// Fixed relay buffer size per direction. Two buffers exist per established tunnel at most.
+const RELAY_BUFFER_BYTES: u64 = 65_536
+const NO_FD: i32 = -1
+const GEN_MASK: u64 = 0x3fff_ffff
+const GEN_LIMIT: u32 = 0x3fff_ffff
+const LISTENER_RETRY_NS: u64 = 100_000_000
+
+@derive(Copy, std.Eq)
+enum Phase {
+    Greeting
+    GreetingFlush
+    Request
+    Resolving
+    Connecting
+    Relaying
+    Closing
+}
+
+struct Conn {
+    phase: Phase,
+    client_fd: i32,
+    upstream_fd: i32,
+    in_data: std.bytes.Bytes,
+    out_data: std.bytes.Bytes,
+    in_off: u64,
+    out_off: u64,
+    close_after_flush: bool,
+    client_registered: bool,
+    client_read: bool,
+    client_write: bool,
+    up_registered: bool,
+    up_read: bool,
+    up_write: bool,
+    c2s_eof: bool,
+    s2c_eof: bool,
+    c2s_shutdown: bool,
+    s2c_shutdown: bool,
+    last_activity_ns: u64,
+    pending_port: u16,
+    filter_dns_by_ip: bool,
+    targets: Vec<std.sys.SocketAddr>,
+    target_idx: u64,
+}
+
+priv fn Conn.new(client_fd: i32, move in_data: std.bytes.Bytes, move out_data: std.bytes.Bytes) -> Conn {
+    Conn {
+        phase: .Greeting,
+        client_fd,
+        upstream_fd: NO_FD,
+        in_data,
+        out_data,
+        in_off: 0,
+        out_off: 0,
+        close_after_flush: false,
+        client_registered: true,
+        client_read: true,
+        client_write: false,
+        up_registered: false,
+        up_read: false,
+        up_write: false,
+        c2s_eof: false,
+        s2c_eof: false,
+        c2s_shutdown: false,
+        s2c_shutdown: false,
+        last_activity_ns: 0,
+        pending_port: 0,
+        filter_dns_by_ip: false,
+        targets: Vec.new<std.sys.SocketAddr>(),
+        target_idx: 0,
+    }
+}
+
+struct Slot {
+    gen: u32,
+    conn: Option<Conn>,
+}
+
+struct Server {
+    cfg: Config,
+    poll: std.sys.Poller,
+    listener_fd: i32,
+    slots: Vec<Slot>,
+    free_slots: Vec<u64>,
+    timers: std.sys.TimerHeap,
+    ready: Vec<std.sys.PollEvent>,
+    small_pool: Vec<std.bytes.Bytes>,
+    relay_pool: Vec<std.bytes.Bytes>,
+    max_small_pool: u64,
+    max_relay_pool: u64,
+    listener_slot: u64,
+    listener_paused: bool,
+    active: u64,
+    dns_sender: std.sync.Sink<DnsRequest>,
+    dns_inbox: std.sync.Channel<DnsResponse>,
+    dns_wake_token: std.sys.Token,
+}
+
+@derive(Copy, std.Eq)
+enum ReadStep {
+    Moved { n: u64 }
+    Blocked
+    Eof
+    Failed
+}
+
+@derive(Copy, std.Eq)
+enum WriteStep {
+    Done
+    Moved { n: u64 }
+    Blocked
+    Failed
+}
+
+@derive(Copy, std.Eq)
+enum ConnectStart {
+    Connected { fd: i32 }
+    InProgress { fd: i32 }
+    Failed { code: i32 }
+}
+
+@derive(Copy, std.Eq)
+enum FinishStep {
+    Ok
+    Failed { code: i32 }
+}
+
+priv fn make_token(slot: u64, gen: u32, upstream: bool) -> std.sys.Token {
+    let side: u64 = if upstream { 1u64 << 30u64 } else { 0u64 }
+    let high: u64 = side | (gen.to_u64() & GEN_MASK)
+    std.sys.Token { raw: (high << 32u64) | (slot & 0xffff_ffffu64) }
+}
+
+priv fn token_slot(raw: u64) -> u64 {
+    raw & 0xffff_ffffu64
+}
+
+priv fn token_gen(raw: u64) -> u32 {
+    ((raw >> 32u64) & GEN_MASK).to_u32()
+}
+
+priv fn token_upstream(raw: u64) -> bool {
+    ((raw >> 62u64) & 1u64) != 0u64
+}
+
+priv fn would_block(err: std.sys.IoError) -> bool {
+    if err.kind is .WouldBlock {
+        return true
+    }
+    err.is_interrupted()
+}
+
+priv fn errno_of(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other { code } => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => std.os.ETIMEDOUT,
+        .NotPermitted => std.os.EPERM,
+        .Denied => std.os.EACCES,
+        .BrokenPipe => std.os.EPIPE,
+        .Invalid => std.os.EINVAL,
+        _ => 0,
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+priv fn recv_raw(fd: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> ReadStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(f, mut buf, max_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(0) => .Eof,
+        .Ok(n) => .Moved { n },
+        .Err(err) => if would_block(err) { .Blocked } else { .Failed },
+    }
+}
+
+priv fn send_raw(fd: i32, tx: std.bytes.Bytes, from: u64) -> WriteStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_from(f, tx, from)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(0) => .Failed,
+        .Ok(n) => .Moved { n },
+        .Err(err) => if would_block(err) { .Blocked } else { .Failed },
+    }
+}
+
+priv fn shutdown_write_raw(fd: i32) -> bool needs { std.sys.Net } {
+    if fd < 0 {
+        return false
+    }
+    let f = std.os.from_raw(fd)
+    let ok: bool = try {
+        std.sys.Net.shutdown_write(f)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn start_connect(addr: std.sys.SocketAddr) -> ConnectStart needs { std.sys.Net } {
+    let res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(started) => match move started {
+            .Connected { fd } => .Connected { fd: std.os.into_raw(move fd) },
+            .InProgress { fd } => .InProgress { fd: std.os.into_raw(move fd) },
+        },
+        .Err(err) => .Failed { code: errno_of(err) },
+    }
+}
+
+priv fn finish_connect(fd: i32) -> FinishStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let code: i32 = 0
+    let ok: bool = try {
+        std.sys.Net.connect_finish(f)?
+        true
+    } catch {
+        err => {
+            code = errno_of(err)
+            false
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    if ok { .Ok } else { .Failed { code } }
+}
+
+priv fn poll_add(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn poll_modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn poll_remove(mut p: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut p, fd) ?? ()
+}
+
+priv fn interest_for(readable: bool, writable: bool) -> std.sys.Interest {
+    if readable && writable {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if readable {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+}
+
+priv fn Server.take_small(mut s: Server) -> std.bytes.Bytes {
+    match s.small_pool.try_pop() {
+        .Some(b) => {
+            b.clear()
+            b
+        },
+        .None => std.bytes.Bytes.with_capacity(SMALL_BUFFER_BYTES),
+    }
+}
+
+priv fn Server.take_relay(mut s: Server) -> std.bytes.Bytes {
+    match s.relay_pool.try_pop() {
+        .Some(b) => {
+            b.clear()
+            b
+        },
+        .None => std.bytes.Bytes.with_capacity(RELAY_BUFFER_BYTES),
+    }
+}
+
+priv fn Server.recycle(mut s: Server, move b: std.bytes.Bytes) {
+    let cap: u64 = b.cap()
+    if cap == 0 {
+        return
+    }
+    b.clear()
+    if cap >= RELAY_BUFFER_BYTES {
+        if s.relay_pool.len() < s.max_relay_pool {
+            s.relay_pool.push(move b)
+        }
+    } else if s.small_pool.len() < s.max_small_pool {
+        s.small_pool.push(move b)
+    }
+}
+
+priv fn Server.arm_timer(mut s: Server, slot: u64, timeout_ns: u64) needs { std.sys.Clock } {
+    if timeout_ns == 0 {
+        s.timers.set(slot, .None)
+    } else {
+        let now: u64 = std.sys.Clock.now()
+        s.timers.set(slot, .Some(now + timeout_ns))
+    }
+}
+
+priv fn alloc_slot(mut s: Server) -> Option<(u64, u32)> {
+    if s.active >= s.cfg.max_connections {
+        return .None
+    }
+    match s.free_slots.try_pop() {
+        .Some(slot) => {
+            let old: u32 = s.slots[slot].gen
+            let next: u32 = if old >= GEN_LIMIT { 1 } else { old + 1 }
+            s.slots[slot].gen = next
+            s.timers.set(slot, .None)
+            .Some((slot, next))
+        },
+        .None => {
+            let slot: u64 = s.slots.len()
+            s.slots.push(Slot { gen: 1, conn: .None })
+            .Some((slot, 1))
+        },
+    }
+}
+
+priv fn take_conn(mut s: Server, slot: u64) -> Option<Conn> {
+    if slot >= s.slots.len() {
+        return .None
+    }
+    std.mem.replace<Option<Conn>>(mut s.slots[slot].conn, .None)
+}
+
+priv fn put_conn(mut s: Server, slot: u64, move c: Conn) {
+    s.slots[slot].conn = .Some(move c)
+}
+
+priv fn slot_matches(s: Server, slot: u64, gen: u32) -> bool {
+    if slot >= s.slots.len() {
+        return false
+    }
+    if s.slots[slot].gen != gen {
+        return false
+    }
+    s.slots[slot].conn is .Some(_)
+}
+
+priv fn close_conn(mut s: Server, slot: u64, mut c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    if c.client_fd >= 0 {
+        if c.client_registered {
+            poll_remove(mut s.poll, c.client_fd)
+            c.client_registered = false
+        }
+        close_raw(c.client_fd)
+        c.client_fd = NO_FD
+    }
+    if c.upstream_fd >= 0 {
+        if c.up_registered {
+            poll_remove(mut s.poll, c.upstream_fd)
+            c.up_registered = false
+        }
+        close_raw(c.upstream_fd)
+        c.upstream_fd = NO_FD
+    }
+    s.timers.set(slot, .None)
+    let in_old = std.mem.replace<std.bytes.Bytes>(mut c.in_data, std.bytes.Bytes.new())
+    s.recycle(in_old)
+    let out_old = std.mem.replace<std.bytes.Bytes>(mut c.out_data, std.bytes.Bytes.new())
+    s.recycle(out_old)
+    if s.active > 0 {
+        s.active -= 1
+    }
+    s.free_slots.push(slot)
+}
+
+priv fn drop_upstream(mut s: Server, mut c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    if c.upstream_fd >= 0 {
+        if c.up_registered {
+            poll_remove(mut s.poll, c.upstream_fd)
+            c.up_registered = false
+            c.up_read = false
+            c.up_write = false
+        }
+        close_raw(c.upstream_fd)
+        c.upstream_fd = NO_FD
+    }
+}
+
+priv fn flush_to_client(mut c: Conn) -> WriteStep needs { std.sys.Net } {
+    loop {
+        let len: u64 = c.out_data.len()
+        if c.out_off >= len {
+            if len > 0 {
+                c.out_data.clear()
+                c.out_off = 0
+            }
+            return .Done
+        }
+        match send_raw(c.client_fd, c.out_data, c.out_off) {
+            .Moved { n } => c.out_off += n,
+            .Done => return .Done,
+            .Blocked => return .Blocked,
+            .Failed => return .Failed,
+        }
+    }
+}
+
+priv fn flush_to_upstream(mut c: Conn) -> WriteStep needs { std.sys.Net } {
+    loop {
+        let len: u64 = c.in_data.len()
+        if c.in_off >= len {
+            if len > 0 {
+                c.in_data.clear()
+                c.in_off = 0
+            }
+            return .Done
+        }
+        match send_raw(c.upstream_fd, c.in_data, c.in_off) {
+            .Moved { n } => c.in_off += n,
+            .Done => return .Done,
+            .Blocked => return .Blocked,
+            .Failed => return .Failed,
+        }
+    }
+}
+
+priv fn queue_error_phase(mut c: Conn, rep: u8) {
+    c.phase = .Closing
+    c.out_data.push_bytes(reply_bytes(rep))
+}
+
+priv fn enter_relay(mut s: Server, slot: u64, mut c: Conn) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    c.phase = .Relaying
+    c.last_activity_ns = now
+    c.targets.clear()
+    c.out_data.push_bytes(reply_bytes(REPLY_SUCCEEDED))
+    let idle: u64 = s.cfg.idle_timeout_ns
+    if idle > 0 {
+        s.timers.set(slot, .Some(now + idle))
+    } else {
+        s.timers.set(slot, .None)
+    }
+}
+
+priv fn begin_connect(mut s: Server, slot: u64, mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
+    c.phase = .Connecting
+    let last_code: i32 = 0
+    loop {
+        if c.target_idx >= c.targets.len() {
+            queue_error_phase(mut c, reply_for_errno(last_code))
+            return
+        }
+        let addr: std.sys.SocketAddr = c.targets[c.target_idx]
+        match start_connect(addr) {
+            .Connected { fd } => {
+                c.upstream_fd = fd
+                enter_relay(mut s, slot, mut c)
+                return
+            },
+            .InProgress { fd } => {
+                c.upstream_fd = fd
+                return
+            },
+            .Failed { code } => {
+                last_code = code
+                c.target_idx += 1
+            },
+        }
+    }
+}
+
+/// Parses buffered handshake bytes, queues replies, and transitions into resolving/connecting.
+/// Returns false when the connection must close.
+priv fn pump_handshake(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        match c.phase {
+            .Greeting => {
+                match parse_greeting(c.in_data.view_of()) {
+                    .Incomplete => return true,
+                    .Malformed => return false,
+                    .Complete { accepted, consumed } => {
+                        c.in_data.consume(consumed)
+                        c.out_data.push_bytes(method_reply(accepted))
+                        c.phase = .GreetingFlush
+                        c.close_after_flush = !accepted
+                    },
+                }
+            },
+            .GreetingFlush => {
+                match flush_to_client(mut c) {
+                    .Done => {
+                        if c.close_after_flush {
+                            return false
+                        }
+                        c.phase = .Request
+                    },
+                    .Moved { n: _ } => return true,
+                    .Blocked => return true,
+                    .Failed => return false,
+                }
+            },
+            .Request => {
+                let parsed = parse_request(c.in_data.view_of())
+                match parsed {
+                    .Incomplete => return true,
+                    .Malformed => return false,
+                    .BadReserved => {
+                        queue_error_phase(mut c, REPLY_GENERAL_FAILURE)
+                    },
+                    .UnsupportedCommand => {
+                        queue_error_phase(mut c, REPLY_COMMAND_NOT_SUPPORTED)
+                    },
+                    .UnsupportedAddressType => {
+                        queue_error_phase(mut c, REPLY_ADDRESS_TYPE_NOT_SUPPORTED)
+                    },
+                    .InvalidAddress => {
+                        queue_error_phase(mut c, REPLY_GENERAL_FAILURE)
+                    },
+                    .Connect { target, consumed } => {
+                        c.in_data.consume(consumed)
+                        match target {
+                            .V4 { ip, port } => {
+                                if !s.cfg.allow.allows_ip(.V4(ip), port) {
+                                    queue_error_phase(mut c, REPLY_NOT_ALLOWED)
+                                } else {
+                                    c.targets.push(std.sys.SocketAddr.v4(ip, port))
+                                    c.target_idx = 0
+                                    s.arm_timer(slot, s.cfg.connect_timeout_ns)
+                                    begin_connect(mut s, slot, mut c)
+                                }
+                            },
+                            .V6 { ip, port } => {
+                                if !s.cfg.allow.allows_ip(.V6(ip), port) {
+                                    queue_error_phase(mut c, REPLY_NOT_ALLOWED)
+                                } else {
+                                    c.targets.push(std.sys.SocketAddr.v6(ip, port))
+                                    c.target_idx = 0
+                                    s.arm_timer(slot, s.cfg.connect_timeout_ns)
+                                    begin_connect(mut s, slot, mut c)
+                                }
+                            },
+                            .Domain { host, port } => {
+                                let name_ok: bool = s.cfg.allow.allows_domain_name(host, port)
+                                if !name_ok && !s.cfg.allow.has_ip_rules {
+                                    queue_error_phase(mut c, REPLY_NOT_ALLOWED)
+                                } else {
+                                    c.pending_port = port
+                                    c.filter_dns_by_ip = !name_ok
+                                    c.phase = .Resolving
+                                    s.arm_timer(slot, s.cfg.connect_timeout_ns)
+                                    let id: u64 = make_token(slot, gen, false).raw
+                                    let sent = s.dns_sender.try_send(DnsRequest { id, host })
+                                    if sent.is_err() {
+                                        queue_error_phase(mut c, REPLY_GENERAL_FAILURE)
+                                    }
+                                }
+                            },
+                        }
+                        return true
+                    },
+                }
+            },
+            .Closing => {
+                match flush_to_client(mut c) {
+                    .Done => return false,
+                    .Moved { n: _ } => return true,
+                    .Blocked => return true,
+                    .Failed => return false,
+                }
+            },
+            .Resolving | .Connecting | .Relaying => return true,
+        }
+    }
+}
+
+priv fn client_wants_read(c: Conn) -> bool {
+    match c.phase {
+        .Greeting | .Request => true,
+        .GreetingFlush | .Closing => false,
+        .Resolving | .Connecting => !c.c2s_eof && c.in_data.len() < SMALL_BUFFER_BYTES,
+        .Relaying => !c.c2s_eof && c.in_data.len() == 0,
+    }
+}
+
+priv fn client_wants_write(c: Conn) -> bool {
+    c.out_data.len() > 0
+}
+
+priv fn upstream_wants_read(c: Conn) -> bool {
+    c.upstream_fd >= 0 && c.phase is .Relaying && !c.s2c_eof && c.out_data.len() == 0
+}
+
+priv fn upstream_wants_write(c: Conn) -> bool {
+    if c.upstream_fd < 0 {
+        return false
+    }
+    if c.phase is .Connecting {
+        return true
+    }
+    c.phase is .Relaying && c.in_data.len() > 0
+}
+
+priv fn set_fd_interest(mut s: Server, fd: i32, token: std.sys.Token, want_r: bool, want_w: bool, mut registered: bool, mut had_r: bool, mut had_w: bool) -> bool needs { std.sys.Poll } {
+    if want_r || want_w {
+        let interest = interest_for(want_r, want_w)
+        if !registered {
+            if !poll_add(mut s.poll, fd, token, interest) {
+                return false
+            }
+            registered = true
+        } else if want_r != had_r || want_w != had_w {
+            if !poll_modify(mut s.poll, fd, token, interest) {
+                return false
+            }
+        }
+        had_r = want_r
+        had_w = want_w
+        true
+    } else {
+        if registered {
+            poll_remove(mut s.poll, fd)
+            registered = false
+        }
+        had_r = false
+        had_w = false
+        true
+    }
+}
+
+priv fn update_interests(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool needs { std.sys.Poll } {
+    let cr: bool = client_wants_read(c)
+    let cw: bool = client_wants_write(c)
+    if !set_fd_interest(mut s, c.client_fd, make_token(slot, gen, false), cr, cw, mut c.client_registered, mut c.client_read, mut c.client_write) {
+        return false
+    }
+    if c.upstream_fd >= 0 {
+        let ur: bool = upstream_wants_read(c)
+        let uw: bool = upstream_wants_write(c)
+        if !set_fd_interest(mut s, c.upstream_fd, make_token(slot, gen, true), ur, uw, mut c.up_registered, mut c.up_read, mut c.up_write) {
+            return false
+        }
+    }
+    true
+}
+
+/// Flushes pending output, propagates half-closes, closes completed tunnels, and updates
+/// the poller interests. Returns false when the connection should be closed.
+priv fn settle(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if c.out_data.len() > 0 {
+        match flush_to_client(mut c) {
+            .Failed => return false,
+            _ => (),
+        }
+    }
+    if c.phase is .Relaying && c.out_data.len() == 0 && c.out_data.cap() >= RELAY_BUFFER_BYTES {
+        let old = std.mem.replace<std.bytes.Bytes>(mut c.out_data, s.take_small())
+        s.recycle(move old)
+    }
+    if c.phase is .Closing {
+        return c.out_data.len() > 0
+    }
+    if c.phase is .Relaying {
+        if c.in_data.len() > 0 {
+            match flush_to_upstream(mut c) {
+                .Failed => return false,
+                _ => (),
+            }
+        }
+        if c.in_data.len() == 0 && c.in_data.cap() >= RELAY_BUFFER_BYTES {
+            let old = std.mem.replace<std.bytes.Bytes>(mut c.in_data, s.take_small())
+            s.recycle(move old)
+        }
+        if c.c2s_eof && c.in_data.len() == 0 && !c.c2s_shutdown {
+            let _ = shutdown_write_raw(c.upstream_fd)
+            c.c2s_shutdown = true
+        }
+        if c.s2c_eof && c.out_data.len() == 0 && !c.s2c_shutdown {
+            let _ = shutdown_write_raw(c.client_fd)
+            c.s2c_shutdown = true
+        }
+        if c.c2s_shutdown && c.s2c_shutdown && c.in_data.len() == 0 && c.out_data.len() == 0 {
+            return false
+        }
+    }
+    update_interests(mut s, slot, gen, mut c)
+}
+
+priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    match c.phase {
+        .Greeting | .Request => {
+            if readable || hangup || error {
+                if c.in_data.len() >= SMALL_BUFFER_BYTES {
+                    return false
+                }
+                let room: u64 = SMALL_BUFFER_BYTES - c.in_data.len()
+                match recv_raw(c.client_fd, mut c.in_data, room) {
+                    .Moved { n: _ } => (),
+                    .Blocked => (),
+                    .Eof => return false,
+                    .Failed => return false,
+                }
+            }
+            pump_handshake(mut s, slot, gen, mut c)
+        },
+        .GreetingFlush | .Closing => pump_handshake(mut s, slot, gen, mut c),
+        .Resolving | .Connecting => {
+            if readable || hangup || error {
+                if !c.c2s_eof && c.in_data.len() < SMALL_BUFFER_BYTES {
+                    let room: u64 = SMALL_BUFFER_BYTES - c.in_data.len()
+                    match recv_raw(c.client_fd, mut c.in_data, room) {
+                        .Moved { n: _ } => (),
+                        .Blocked => (),
+                        .Eof => c.c2s_eof = true,
+                        .Failed => return false,
+                    }
+                }
+            }
+            true
+        },
+        .Relaying => {
+            if readable || hangup || error {
+                if !c.c2s_eof && c.in_data.len() == 0 {
+                    if c.in_data.cap() < RELAY_BUFFER_BYTES {
+                        let old = std.mem.replace<std.bytes.Bytes>(mut c.in_data, s.take_relay())
+                        s.recycle(move old)
+                    }
+                    match recv_raw(c.client_fd, mut c.in_data, RELAY_BUFFER_BYTES) {
+                        .Moved { n: _ } => c.last_activity_ns = std.sys.Clock.now(),
+                        .Blocked => (),
+                        .Eof => c.c2s_eof = true,
+                        .Failed => return false,
+                    }
+                }
+            }
+            let _ = writable
+            true
+        },
+    }
+}
+
+priv fn process_upstream(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.phase is .Connecting {
+        let ready: bool = writable || hangup || error
+        if ready {
+            match finish_connect(c.upstream_fd) {
+                .Ok => {
+                    enter_relay(mut s, slot, mut c)
+                },
+                .Failed { code } => {
+                    drop_upstream(mut s, mut c)
+                    c.target_idx += 1
+                    if c.target_idx < c.targets.len() {
+                        begin_connect(mut s, slot, mut c)
+                    } else {
+                        queue_error_phase(mut c, reply_for_errno(code))
+                    }
+                },
+            }
+        }
+        return true
+    }
+    if c.phase is .Relaying {
+        if c.upstream_fd < 0 {
+            return false
+        }
+        if (readable || hangup || error) && !c.s2c_eof && c.out_data.len() == 0 {
+            if c.out_data.cap() < RELAY_BUFFER_BYTES {
+                let old = std.mem.replace<std.bytes.Bytes>(mut c.out_data, s.take_relay())
+                s.recycle(move old)
+            }
+            match recv_raw(c.upstream_fd, mut c.out_data, RELAY_BUFFER_BYTES) {
+                .Moved { n: _ } => c.last_activity_ns = std.sys.Clock.now(),
+                .Blocked => (),
+                .Eof => c.s2c_eof = true,
+                .Failed => return false,
+            }
+        }
+        let _ = writable
+        return true
+    }
+    true
+}
+
+priv fn apply_dns_result(mut s: Server, slot: u64, mut c: Conn, status: DnsStatus, addrs: Vec<str>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if status is .NotFound {
+        queue_error_phase(mut c, REPLY_HOST_UNREACHABLE)
+        return true
+    }
+    if status is .Failed {
+        queue_error_phase(mut c, REPLY_GENERAL_FAILURE)
+        return true
+    }
+    let port: u16 = c.pending_port
+    let filter_ip: bool = c.filter_dns_by_ip
+    for i in 0..addrs.len() {
+        let parsed: Result<std.sys.SocketAddr, std.Malformed> = try {
+            .Ok(std.sys.SocketAddr.parse_ip(addrs[i], port)?)
+        } catch {
+            err => .Err(err),
+        }
+        match parsed {
+            .Ok(sa) => {
+                if !filter_ip || s.cfg.allow.allows_ip(sa.ip(), port) {
+                    c.targets.push(sa)
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    if c.targets.len() == 0 {
+        let rep: u8 = if filter_ip { REPLY_NOT_ALLOWED } else { REPLY_HOST_UNREACHABLE }
+        queue_error_phase(mut c, rep)
+        return true
+    }
+    c.target_idx = 0
+    begin_connect(mut s, slot, mut c)
+    true
+}
+
+priv fn handle_one_dns_response(mut s: Server, move resp: DnsResponse) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let DnsResponse { id, status, addrs } = move resp
+    if token_upstream(id) {
+        return
+    }
+    let slot: u64 = token_slot(id)
+    let gen: u32 = token_gen(id)
+    if !slot_matches(s, slot, gen) {
+        return
+    }
+    let .Some(c) = take_conn(mut s, slot) else {
+        return
+    }
+    let keep = true
+    if c.phase is .Resolving {
+        keep = apply_dns_result(mut s, slot, mut c, status, addrs)
+        if keep {
+            keep = settle(mut s, slot, gen, mut c)
+        }
+    }
+    if keep {
+        put_conn(mut s, slot, move c)
+    } else {
+        close_conn(mut s, slot, mut c)
+    }
+}
+
+priv fn handle_dns_wake(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop {
+        let got = s.dns_inbox.try_recv()
+        match got {
+            .Ok(resp) => handle_one_dns_response(mut s, move resp),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn handle_timer(mut s: Server, slot: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if slot >= s.slots.len() || (s.slots[slot].conn is .None) {
+        return
+    }
+    let gen: u32 = s.slots[slot].gen
+    let .Some(c) = take_conn(mut s, slot) else {
+        return
+    }
+    if c.phase is .Connecting || c.phase is .Resolving {
+        // A dial or DNS lookup hit its deadline: answer with a SOCKS failure reply.
+        queue_error_phase(mut c, REPLY_TTL_EXPIRED)
+        let keep: bool = settle(mut s, slot, gen, mut c)
+        if keep {
+            s.arm_timer(slot, 2_000_000_000)
+            put_conn(mut s, slot, move c)
+        } else {
+            close_conn(mut s, slot, mut c)
+        }
+        return
+    }
+    let keep = false
+    if c.phase is .Relaying {
+        let idle: u64 = s.cfg.idle_timeout_ns
+        if idle == 0 {
+            s.timers.set(slot, .None)
+            keep = true
+        } else {
+            let now: u64 = std.sys.Clock.now()
+            let deadline: u64 = c.last_activity_ns + idle
+            if now < deadline {
+                s.timers.set(slot, .Some(deadline))
+                keep = true
+            }
+        }
+    }
+    if keep {
+        put_conn(mut s, slot, move c)
+    } else {
+        close_conn(mut s, slot, mut c)
+    }
+}
+
+priv fn handle_listener(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let l = std.os.from_raw(s.listener_fd)
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move l)
+        match res {
+            .Ok(fd) => {
+                let raw: i32 = std.os.into_raw(move fd)
+                accept_client(mut s, raw)
+            },
+            .Err(err) => {
+                if would_block(err) {
+                    break
+                }
+                // Back off briefly on persistent accept errors (EMFILE/ENFILE/ENOBUFS)
+                // instead of spinning on a level-triggered listener.
+                poll_remove(mut s.poll, s.listener_fd)
+                s.listener_paused = true
+                let now: u64 = std.sys.Clock.now()
+                s.timers.set(s.listener_slot, .Some(now + LISTENER_RETRY_NS))
+                break
+            },
+        }
+    }
+}
+
+priv fn accept_client(mut s: Server, client_fd: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let slot_gen: Option<(u64, u32)> = alloc_slot(mut s)
+    let .Some((slot, gen)) = slot_gen else {
+        close_raw(client_fd)
+        return
+    }
+    let in_data: std.bytes.Bytes = s.take_small()
+    let out_data: std.bytes.Bytes = s.take_small()
+    let c = Conn.new(client_fd, in_data, out_data)
+    let token = make_token(slot, gen, false)
+    if !poll_add(mut s.poll, client_fd, token, std.sys.Interest.of(.Readable)) {
+        s.recycle(c.in_data)
+        s.recycle(c.out_data)
+        c.in_data = std.bytes.Bytes.new()
+        c.out_data = std.bytes.Bytes.new()
+        close_raw(client_fd)
+        s.free_slots.push(slot)
+        return
+    }
+    s.active += 1
+    s.arm_timer(slot, s.cfg.handshake_timeout_ns)
+    put_conn(mut s, slot, move c)
+}
+
+priv fn handle_client_event(mut s: Server, slot: u64, gen: u32, readable: bool, writable: bool, hangup: bool, error: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if !slot_matches(s, slot, gen) {
+        return
+    }
+    let .Some(c) = take_conn(mut s, slot) else {
+        return
+    }
+    let keep: bool = process_client(mut s, slot, gen, mut c, readable, writable, hangup, error) && settle(mut s, slot, gen, mut c)
+    if keep {
+        put_conn(mut s, slot, move c)
+    } else {
+        close_conn(mut s, slot, mut c)
+    }
+}
+
+priv fn handle_upstream_event(mut s: Server, slot: u64, gen: u32, readable: bool, writable: bool, hangup: bool, error: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if !slot_matches(s, slot, gen) {
+        return
+    }
+    let .Some(c) = take_conn(mut s, slot) else {
+        return
+    }
+    let keep: bool = process_upstream(mut s, slot, gen, mut c, readable, writable, hangup, error) && settle(mut s, slot, gen, mut c)
+    if keep {
+        put_conn(mut s, slot, move c)
+    } else {
+        close_conn(mut s, slot, mut c)
+    }
+}
+
+priv fn handle_event(mut s: Server, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let raw: u64 = ev.token.raw
+    if raw == LISTENER_TOKEN_RAW {
+        handle_listener(mut s)
+        return
+    }
+    match std.sys.Token.timer_slot(ev.token) {
+        .Some(slot) => {
+            if s.timers.take_fired(slot) {
+                if slot == s.listener_slot {
+                    if s.listener_paused {
+                        if poll_add(mut s.poll, s.listener_fd, std.sys.Token { raw: LISTENER_TOKEN_RAW }, std.sys.Interest.of(.Readable)) {
+                            s.listener_paused = false
+                        } else {
+                            let now: u64 = std.sys.Clock.now()
+                            s.timers.set(s.listener_slot, .Some(now + LISTENER_RETRY_NS))
+                        }
+                    }
+                } else {
+                    handle_timer(mut s, slot)
+                }
+            }
+            return
+        },
+        .None => (),
+    }
+    if raw == s.dns_wake_token.raw {
+        handle_dns_wake(mut s)
+        return
+    }
+    let slot: u64 = token_slot(raw)
+    let gen: u32 = token_gen(raw)
+    if token_upstream(raw) {
+        handle_upstream_event(mut s, slot, gen, ev.readable, ev.writable, ev.hangup, ev.error)
+    } else {
+        handle_client_event(mut s, slot, gen, ev.readable, ev.writable, ev.hangup, ev.error)
+    }
+}
+
+/// Runs the proxy event loop until the poller fails.
+pub fn run_server(move cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Stdio } {
+    let result: Result<(), std.sys.IoError> = try {
+        run_loop(move cfg)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match result {
+        .Ok(()) => 0,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("socks5: $err")
+            1
+        },
+    }
+}
+
+priv fn listen_options_for(ip: std.sys.IpAddr) -> std.sys.ListenOptions {
+    match ip {
+        .V4(_) => std.sys.ListenOptions { backlog: 1024, v6_only: .None },
+        .V6(_) => std.sys.ListenOptions { backlog: 1024, v6_only: .Some(true) },
+    }
+}
+
+priv fn run_loop(move cfg: Config) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError } {
+    let listen_addr = std.sys.SocketAddr.from_ip(cfg.listen_ip, cfg.port)
+    let listener: std.os.Fd = std.sys.Net.listen(listen_addr, listen_options_for(cfg.listen_ip))?
+    let actual_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    let listener_raw: i32 = std.os.into_raw(move listener)
+    let bound_text: str = std.sys.SocketAddr.text(std.sys.SocketAddr.from_ip(cfg.listen_ip, actual_port))
+
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            close_raw(listener_raw)
+            fail err
+        },
+    }
+    let waker_token = std.sys.Token { raw: WAKE_TOKEN_RAW }
+    let waker: std.sys.Waker = try {
+        poll.waker(waker_token)?
+    } catch {
+        err => {
+            close_raw(listener_raw)
+            std.sys.Poll.close(mut poll) ?? ()
+            fail err
+        },
+    }
+    if !poll_add(mut poll, listener_raw, std.sys.Token { raw: LISTENER_TOKEN_RAW }, std.sys.Interest.of(.Readable)) {
+        close_raw(listener_raw)
+        std.sys.Waker.release(move waker)
+        std.sys.Poll.close(mut poll) ?? ()
+        fail std.sys.io_of(std.os.EBADF, "listener")
+    }
+
+    let req_capacity: u64 = if cfg.max_connections < DNS_QUEUE_CAPACITY { cfg.max_connections } else { DNS_QUEUE_CAPACITY }
+    let req_ch: std.sync.Channel<DnsRequest> = std.sync.Channel.new<DnsRequest>(req_capacity)
+    let resp_ch: std.sync.Channel<DnsResponse> = std.sync.Channel.new<DnsResponse>(0)
+    let req_sender: std.sync.Sink<DnsRequest> = req_ch.sink()
+    let r0: std.sync.Receiver<DnsRequest> = dns_receiver(req_ch)
+    let r1: std.sync.Receiver<DnsRequest> = dns_receiver(req_ch)
+    let rs0: std.sync.Sink<DnsResponse> = resp_ch.sink()
+    let rs1: std.sync.Sink<DnsResponse> = resp_ch.sink()
+    let w0: std.sys.Waker = waker.share()
+    let w1: std.sys.Waker = waker.share()
+    let spawn0: Result<std.sys.Thread<()>, std.sys.IoError> = try {
+        .Ok(spawn_dns_worker(DnsWorkerArgs { requests: r0, responses: rs0, waker: w0 })?)
+    } catch {
+        err => .Err(err),
+    }
+    let h0: std.sys.Thread<()> = match spawn0 {
+        .Ok(h) => h,
+        .Err(err) => {
+            std.sync.Receiver.release(move r1)
+            std.sync.Sink.release(move rs1)
+            std.sys.Waker.release(move w1)
+            std.sync.Sink.release(move req_sender)
+            std.sync.Channel.release(move req_ch)
+            std.sync.Channel.release(move resp_ch)
+            std.sys.Waker.release(move waker)
+            close_raw(listener_raw)
+            std.sys.Poll.close(mut poll) ?? ()
+            fail err
+        },
+    }
+    let spawn1: Result<std.sys.Thread<()>, std.sys.IoError> = try {
+        .Ok(spawn_dns_worker(DnsWorkerArgs { requests: r1, responses: rs1, waker: w1 })?)
+    } catch {
+        err => .Err(err),
+    }
+    let h1: std.sys.Thread<()> = match spawn1 {
+        .Ok(h) => h,
+        .Err(err) => {
+            std.sync.Sink.close(req_sender)
+            std.sync.Sink.release(move req_sender)
+            std.sync.Channel.release(move req_ch)
+            std.sync.Channel.release(move resp_ch)
+            std.sys.Waker.release(move waker)
+            std.sys.Thread.join(move h0)
+            close_raw(listener_raw)
+            std.sys.Poll.close(mut poll) ?? ()
+            fail err
+        },
+    }
+
+    let wanted_small: u64 = cfg.max_connections * 2 + 8
+    let max_small: u64 = if wanted_small < 4096 { wanted_small } else { 4096 }
+    let wanted_relay: u64 = cfg.max_connections * 2
+    let max_relay: u64 = if wanted_relay < 128 { wanted_relay } else { 128 }
+    let listener_slot: u64 = cfg.max_connections
+    let s = Server {
+        cfg,
+        poll,
+        listener_fd: listener_raw,
+        slots: Vec.new<Slot>(),
+        free_slots: Vec.new<u64>(),
+        timers: std.sys.TimerHeap.new(),
+        ready: Vec.with_capacity(std.sys.Poll.batch_capacity()),
+        small_pool: Vec.new<std.bytes.Bytes>(),
+        relay_pool: Vec.new<std.bytes.Bytes>(),
+        max_small_pool: max_small,
+        max_relay_pool: max_relay,
+        listener_slot,
+        listener_paused: false,
+        active: 0,
+        dns_sender: req_sender,
+        dns_inbox: resp_ch,
+        dns_wake_token: waker_token,
+    }
+    std.sys.Stdio.eprintln("socks5: listening on $bound_text")
+
+    let stop: Option<std.sys.IoError> = .None
+    while stop is .None {
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait_timers(mut s.poll, mut s.timers, mut s.ready, .None)?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(_) => {
+                let i: u64 = 0
+                while i < s.ready.len() {
+                    let ev: std.sys.PollEvent = s.ready[i]
+                    i += 1
+                    handle_event(mut s, ev)
+                }
+            },
+            .Err(err) => {
+                stop = .Some(err)
+            },
+        }
+    }
+
+    // Close live connections and release pooled buffers.
+    for idx in 0..s.slots.len() {
+        let maybe = std.mem.replace<Option<Conn>>(mut s.slots[idx].conn, .None)
+        match move maybe {
+            .Some(c) => close_conn(mut s, idx, mut c),
+            .None => (),
+        }
+    }
+    s.small_pool.clear()
+    s.relay_pool.clear()
+
+    // Stop DNS workers, then release all linear channel/waker handles.
+    std.sync.Sink.close(s.dns_sender)
+    std.sync.Sink.release(move s.dns_sender)
+    std.sync.Channel.release(move req_ch)
+    let _ = std.sys.Thread.join(move h0)
+    let _ = std.sys.Thread.join(move h1)
+    std.sync.Channel.release(move s.dns_inbox)
+    std.sys.Waker.release(move waker)
+    close_raw(s.listener_fd)
+    std.sys.Poll.close(mut s.poll) ?? ()
+
+    match stop {
+        .Some(err) => fail err,
+        .None => (),
+    }
+}

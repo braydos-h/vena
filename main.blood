@@ -1,0 +1,32 @@
+/// socks5: a lightweight, single-threaded, event-driven SOCKS5 CONNECT proxy.
+namespace socks5
+
+pub const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads } {
+    let args: Vec<str> = std.os.args()
+    let parsed: Result<Config, ConfigError> = try {
+        .Ok(parse_args(args)?)
+    } catch {
+        err => .Err(err),
+    }
+    let cfg: Config = match parsed {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("socks5: ${err.message} (try --help)")
+            return 2
+        },
+    }
+    match cfg.action {
+        .Help => {
+            std.sys.Stdio.write_out(help_text()) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            0
+        },
+        .Version => {
+            std.sys.Stdio.write_out("socks5 $VERSION\n") ?? ()
+            0
+        },
+        .Run => run_server(move cfg),
+    }
+}

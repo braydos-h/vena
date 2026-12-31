@@ -1,0 +1,5 @@
+Package {
+    name: "socks5"
+    version: "0.1.0"
+    entry: "socks5.main"
+}

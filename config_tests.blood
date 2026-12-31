@@ -1,0 +1,146 @@
+namespace socks5
+
+fn allows_target(a: AllowList, t: Target) -> bool {
+    match t {
+        .V4 { ip, port } => a.allows_ip(.V4(ip), port),
+        .V6 { ip, port } => a.allows_ip(.V6(ip), port),
+        .Domain { host, port } => a.allows_domain_name(host, port),
+    }
+}
+
+test "default configuration listens on loopback and allows all" {
+    let c = parse_args([])?
+    assert c.action == ConfigAction.Run
+    assert c.listen_ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert c.port == 1080
+    assert c.max_connections == 1024
+    assert c.handshake_timeout_ns == 10_000_000_000
+    assert c.connect_timeout_ns == 10_000_000_000
+    assert c.idle_timeout_ns == 300_000_000_000
+    let target: Target = .Domain { host: "anything.example", port: 443 }
+    assert allows_target(c.allow, target)
+}
+
+test "all flags parse in both separated and equals forms" {
+    let c1 = parse_args([
+        "--listen", "::1", "--port", "1081", "--max-conns", "77",
+        "--handshake-timeout", "2", "--connect-timeout", "3", "--idle-timeout", "4",
+        "--allow", "localhost:80",
+    ])?
+    assert c1.listen_ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST)
+    assert c1.port == 1081 && c1.max_connections == 77
+    assert c1.handshake_timeout_ns == 2_000_000_000
+    assert c1.connect_timeout_ns == 3_000_000_000
+    assert c1.idle_timeout_ns == 4_000_000_000
+    assert c1.allow.allows_domain_name("LOCALHOST", 80)
+    assert !c1.allow.allows_domain_name("localhost", 81)
+
+    let c2 = parse_args([
+        "--listen=127.0.0.1", "--port=0", "--max-conns=1",
+        "--handshake-timeout=0", "--connect-timeout=0", "--idle-timeout=0",
+    ])?
+    assert c2.port == 0 && c2.max_connections == 1
+    assert c2.handshake_timeout_ns == 0 && c2.connect_timeout_ns == 0 && c2.idle_timeout_ns == 0
+}
+
+test "help and version stop parsing" {
+    assert parse_args(["--help"])?.action == ConfigAction.Help
+    assert parse_args(["-h"])?.action == ConfigAction.Help
+    assert parse_args(["--version"])?.action == ConfigAction.Version
+}
+
+fn config_fails(args: [str]) -> bool {
+    try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        ConfigError { .. } => true,
+    }
+}
+
+test "invalid options and values fail with ConfigError" {
+    assert config_fails(["--nope"])
+    assert config_fails(["--port"])
+    assert config_fails(["--port", "65536"])
+    assert config_fails(["--port", "abc"])
+    assert config_fails(["--listen", "999.1.1.1"])
+    assert config_fails(["--max-conns", "0"])
+    assert config_fails(["--max-conns", "1000001"])
+    assert config_fails(["--handshake-timeout", "-1"])
+    assert config_fails(["--idle-timeout", "1000000001"])
+    assert config_fails(["--allow", ""])
+    assert config_fails(["--allow", "10.0.0.0/33"])
+    assert config_fails(["--allow", "::1"])
+    assert config_fails(["--allow", "bad host"])
+}
+
+test "domain rules are case-insensitive, exact and wildcard suffix" {
+    let c = parse_args(["--allow", "Example.COM,*.example.org:443"])?
+    let exact: Target = .Domain { host: "example.com", port: 80 }
+    let exact_ci: Target = .Domain { host: "EXAMPLE.com", port: 12345 }
+    let sub: Target = .Domain { host: "a.b.example.org", port: 443 }
+    let apex: Target = .Domain { host: "example.org", port: 443 }
+    let wrong_port: Target = .Domain { host: "a.example.org", port: 80 }
+    let lookalike: Target = .Domain { host: "notexample.org", port: 443 }
+    assert allows_target(c.allow, exact)
+    assert allows_target(c.allow, exact_ci)
+    assert allows_target(c.allow, sub)
+    assert !allows_target(c.allow, apex)
+    assert !allows_target(c.allow, wrong_port)
+    assert !allows_target(c.allow, lookalike)
+}
+
+test "IPv4 CIDR and port rules match literal addresses" {
+    let c = parse_args(["--allow", "10.0.0.0/8:443,127.0.0.1"])?
+    let inside: Target = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x0a010203), port: 443 }
+    let wrong_port: Target = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x0a010203), port: 80 }
+    let outside: Target = .V4 { ip: std.sys.Ipv4Addr.from_bits(0x0b010203), port: 443 }
+    let loopback: Target = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 1234 }
+    assert allows_target(c.allow, inside)
+    assert !allows_target(c.allow, wrong_port)
+    assert !allows_target(c.allow, outside)
+    assert allows_target(c.allow, loopback)
+    assert c.allow.has_ip_rules
+}
+
+test "IPv6 bracketed CIDR and port rules match" {
+    let c = parse_args(["--allow", "[::1]:1080,[2001:db8::]/32"])?
+    let lo: Target = .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 1080 }
+    let lo_wrong_port: Target = .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 1081 }
+    let doc: Target = .V6 { ip: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]), port: 80 }
+    let other: Target = .V6 { ip: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]), port: 80 }
+    assert allows_target(c.allow, lo)
+    assert !allows_target(c.allow, lo_wrong_port)
+    assert allows_target(c.allow, doc)
+    assert !allows_target(c.allow, other)
+}
+
+test "zero prefix matches every address and wildcard matches all ports" {
+    let c4 = parse_args(["--allow", "0.0.0.0/0"])?
+    let any4: Target = .V4 { ip: std.sys.Ipv4Addr.from_bits(0xdeadbeef), port: 1 }
+    assert allows_target(c4.allow, any4)
+    let c6 = parse_args(["--allow", "[::]/0"])?
+    let any6: Target = .V6 { ip: std.sys.Ipv6Addr.from_octets([0xff; 16]), port: 65535 }
+    assert allows_target(c6.allow, any6)
+    let all = parse_args(["--allow", "*"])?
+    assert allows_target(all.allow, any4)
+    assert all.allow.allows_domain_name("random.invalid", 9)
+}
+
+test "domain rules do not authorize literal IPs and literal rules do not authorize names" {
+    let by_name = parse_args(["--allow", "example.com"])?
+    let ip: Target = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 80 }
+    assert !allows_target(by_name.allow, ip)
+    assert !by_name.allow.has_ip_rules
+    let by_ip = parse_args(["--allow", "127.0.0.1"])?
+    let name: Target = .Domain { host: "127.0.0.1", port: 80 }
+    assert !by_ip.allow.allows_domain_name("127.0.0.1", 80)
+    assert by_ip.allow.allows_ip(.V4(std.sys.Ipv4Addr.LOCALHOST), 80)
+    let _ = name
+}
+
+test "comma separated allow list adds each rule" {
+    let c = parse_args(["--allow", "127.0.0.1, example.com:443, 10.0.0.0/8"])?
+    assert c.allow.rules.len() == 3
+    assert c.allow.has_ip_rules
+}

@@ -1,0 +1,170 @@
+/// SOCKS5 wire format (RFC 1928): greeting and CONNECT request parsing, reply encoding.
+/// Pure functions over borrowed bytes so the event loop can parse partial input without I/O.
+namespace socks5
+
+pub const SOCKS_VERSION: u8 = 5
+pub const METHOD_NO_AUTH: u8 = 0
+pub const METHOD_NO_ACCEPTABLE: u8 = 255
+pub const CMD_CONNECT: u8 = 1
+pub const ATYP_IPV4: u8 = 1
+pub const ATYP_DOMAIN: u8 = 3
+pub const ATYP_IPV6: u8 = 4
+
+pub const REPLY_SUCCEEDED: u8 = 0
+pub const REPLY_GENERAL_FAILURE: u8 = 1
+pub const REPLY_NOT_ALLOWED: u8 = 2
+pub const REPLY_NETWORK_UNREACHABLE: u8 = 3
+pub const REPLY_HOST_UNREACHABLE: u8 = 4
+pub const REPLY_CONNECTION_REFUSED: u8 = 5
+pub const REPLY_TTL_EXPIRED: u8 = 6
+pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 7
+pub const REPLY_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 8
+
+/// A CONNECT destination decoded from a request.
+@derive(std.Eq)
+pub enum Target {
+    V4 { ip: std.sys.Ipv4Addr, port: u16 }
+    V6 { ip: std.sys.Ipv6Addr, port: u16 }
+    Domain { host: str, port: u16 }
+}
+
+/// Outcome of parsing a client greeting from the bytes buffered so far.
+@derive(Copy, std.Eq)
+pub enum GreetingParse {
+    Incomplete
+    Malformed
+    Complete { accepted: bool, consumed: u64 }
+}
+
+/// Outcome of parsing a client request from the bytes buffered so far.
+@derive(std.Eq)
+pub enum RequestParse {
+    Incomplete
+    Malformed
+    BadReserved
+    UnsupportedCommand
+    UnsupportedAddressType
+    InvalidAddress
+    Connect { target: Target, consumed: u64 }
+}
+
+/// Parses a SOCKS5 greeting. Does not allocate.
+pub fn parse_greeting(buf: [u8]) -> GreetingParse {
+    if buf.len() < 2 {
+        return .Incomplete
+    }
+    if buf[0] != SOCKS_VERSION {
+        return .Malformed
+    }
+    let count: u64 = buf[1].to_u64()
+    if count == 0 {
+        return .Malformed
+    }
+    let total: u64 = 2 + count
+    if buf.len() < total {
+        return .Incomplete
+    }
+    let accepted: bool = false
+    let i: u64 = 2
+    while i < total {
+        if buf[i] == METHOD_NO_AUTH {
+            accepted = true
+        }
+        i += 1
+    }
+    .Complete { accepted, consumed: total }
+}
+
+/// Parses a SOCKS5 CONNECT request. The returned `consumed` includes the full request;
+/// bytes after it are client payload and must be forwarded after the tunnel opens.
+pub fn parse_request(buf: [u8]) -> RequestParse {
+    if buf.len() < 4 {
+        return .Incomplete
+    }
+    if buf[0] != SOCKS_VERSION {
+        return .Malformed
+    }
+    if buf[2] != 0 {
+        return .BadReserved
+    }
+    if buf[1] != CMD_CONNECT {
+        return .UnsupportedCommand
+    }
+    let atyp: u8 = buf[3]
+    if atyp == ATYP_IPV4 {
+        if buf.len() < 10 {
+            return .Incomplete
+        }
+        let octets: [u8; 4] = [buf[4], buf[5], buf[6], buf[7]]
+        let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets(octets)
+        let port: u16 = std.bytes.load_u16_be(buf, 8)
+        return .Connect { target: .V4 { ip, port }, consumed: 10 }
+    }
+    if atyp == ATYP_IPV6 {
+        if buf.len() < 22 {
+            return .Incomplete
+        }
+        let octets: [u8; 16] = [
+            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        ]
+        let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(octets)
+        let port: u16 = std.bytes.load_u16_be(buf, 20)
+        return .Connect { target: .V6 { ip, port }, consumed: 22 }
+    }
+    if atyp == ATYP_DOMAIN {
+        if buf.len() < 5 {
+            return .Incomplete
+        }
+        let host_len: u64 = buf[4].to_u64()
+        if host_len == 0 {
+            return .InvalidAddress
+        }
+        let need: u64 = 5 + host_len + 2
+        if buf.len() < need {
+            return .Incomplete
+        }
+        let host: str = try {
+            std.bytes.to_str(buf[5..5 + host_len])?
+        } catch {
+            std.Malformed { .. } => return .InvalidAddress,
+        }
+        let port: u16 = std.bytes.load_u16_be(buf, 5 + host_len)
+        return .Connect { target: .Domain { host, port }, consumed: need }
+    }
+    .UnsupportedAddressType
+}
+
+/// The two-byte method selection message.
+pub fn method_reply(accepted: bool) -> [u8; 2] {
+    if accepted {
+        [SOCKS_VERSION, METHOD_NO_AUTH]
+    } else {
+        [SOCKS_VERSION, METHOD_NO_ACCEPTABLE]
+    }
+}
+
+/// A fixed-size reply: VER, REP, RSV, ATYP=IPv4, BND.ADDR=0.0.0.0, BND.PORT=0.
+pub fn reply_bytes(rep: u8) -> [u8; 10] {
+    [SOCKS_VERSION, rep, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0]
+}
+
+/// Reply code for a target the destination rules reject.
+pub fn reply_for_denied() -> u8 {
+    REPLY_NOT_ALLOWED
+}
+
+/// Maps a connect failure errno-like code to the closest RFC 1928 reply code.
+pub fn reply_for_errno(code: i32) -> u8 {
+    if code == std.os.ECONNREFUSED {
+        REPLY_CONNECTION_REFUSED
+    } else if code == std.os.ENETUNREACH {
+        REPLY_NETWORK_UNREACHABLE
+    } else if code == std.os.EHOSTUNREACH {
+        REPLY_HOST_UNREACHABLE
+    } else if code == std.os.ETIMEDOUT {
+        REPLY_TTL_EXPIRED
+    } else {
+        REPLY_GENERAL_FAILURE
+    }
+}

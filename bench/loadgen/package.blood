@@ -1,0 +1,5 @@
+Package {
+    name: "loadgen"
+    version: "0.1.0"
+    entry: "loadgen.main"
+}

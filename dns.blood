@@ -1,0 +1,101 @@
+/// Asynchronous DNS resolution: a small pool of dedicated OS threads runs the blocking
+/// `std.sys.Dns` resolver and wakes the single-threaded epoll loop through a Waker.
+namespace socks5
+
+const DNS_QUEUE_CAPACITY: u64 = 1024
+
+@derive(Copy, std.Eq)
+pub enum DnsStatus {
+    Ok
+    NotFound
+    Failed
+}
+
+pub struct DnsRequest {
+    pub id: u64
+    pub host: str
+}
+
+pub struct DnsResponse {
+    pub id: u64
+    pub status: DnsStatus
+    pub addrs: Vec<str>
+}
+
+pub struct DnsWorkerArgs {
+    pub requests: std.sync.Receiver<DnsRequest>
+    pub responses: std.sync.Sink<DnsResponse>
+    pub waker: std.sys.Waker
+}
+
+/// Worker loop: takes one lookup at a time, resolves it, sends the result, and coalesced-wakes
+/// the poller. Exits when the request channel closes.
+priv fn dns_worker(move args: DnsWorkerArgs) needs { std.sys.Dns } {
+    let DnsWorkerArgs { requests, responses, waker } = move args
+    loop {
+        let next: Option<DnsRequest> = try {
+            .Some(requests.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(req) = next else {
+            break
+        }
+        let result: Result<Vec<str>, std.sys.DnsError> = try {
+            .Ok(std.sys.Dns.resolve(req.host)?)
+        } catch {
+            err => .Err(err),
+        }
+        let status = DnsStatus.Ok
+        let addrs: Vec<str> = match result {
+            .Ok(found) => found,
+            .Err(err) => {
+                status = match err {
+                    std.sys.DnsError.NotFound { .. } => DnsStatus.NotFound,
+                    std.sys.DnsError.InvalidHost { .. } => DnsStatus.NotFound,
+                    _ => DnsStatus.Failed,
+                }
+                Vec.new<str>()
+            },
+        }
+        let delivered = match responses.send(DnsResponse { id: req.id, status, addrs }) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        if !delivered {
+            break
+        }
+        waker.wake()
+    }
+    std.sync.Receiver.release(move requests)
+    std.sync.Sink.release(move responses)
+    std.sys.Waker.release(move waker)
+}
+
+/// A running DNS worker pool plus the main loop's request sender and response inbox.
+pub struct DnsPool {
+    pub sender: std.sync.Sink<DnsRequest>
+    pub inbox: std.sync.Channel<DnsResponse>
+}
+
+/// Mints one receiver handle for a worker without consuming the request channel.
+pub fn dns_receiver(ch: std.sync.Channel<DnsRequest>) -> std.sync.Receiver<DnsRequest> {
+    std.sync.Channel.with_receiver<DnsRequest, std.sync.Receiver<DnsRequest>>(ch, |r: std.sync.Receiver<DnsRequest>| -> std.sync.Receiver<DnsRequest> {
+        r.share()
+    })
+}
+
+/// Spawns one DNS worker, consuming its receiver, sink and waker handles.
+pub fn spawn_dns_worker(move args: DnsWorkerArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Dns } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("socks5-dns") }, dns_worker) {
+        .Ok(handle) => handle,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let DnsWorkerArgs { requests, responses, waker } = move arg
+            std.sync.Receiver.release(move requests)
+            std.sync.Sink.release(move responses)
+            std.sys.Waker.release(move waker)
+            fail error
+        }
+    }
+}

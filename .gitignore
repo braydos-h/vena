@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/socks5
+bench/__pycache__/
+tests/__pycache__/
+/bench/loadgen/loadgen

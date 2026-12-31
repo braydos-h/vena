@@ -1,0 +1,90 @@
+namespace socks5
+
+test "greeting accepts no-auth among offered methods" {
+    let msg: [u8; 4] = [5, 2, 2, 0]
+    assert parse_greeting(msg) == GreetingParse.Complete { accepted: true, consumed: 4 }
+}
+
+test "greeting rejects a method list without no-auth" {
+    let msg: [u8; 3] = [5, 1, 2]
+    assert parse_greeting(msg) == GreetingParse.Complete { accepted: false, consumed: 3 }
+}
+
+test "greeting needs more bytes and validates header" {
+    let short: [u8; 2] = [5, 2]
+    assert parse_greeting(short) == GreetingParse.Incomplete
+    let bad_ver: [u8; 3] = [4, 1, 0]
+    assert parse_greeting(bad_ver) == GreetingParse.Malformed
+    let empty_methods: [u8; 2] = [5, 0]
+    assert parse_greeting(empty_methods) == GreetingParse.Malformed
+}
+
+test "request parses IPv4 CONNECT including destination" {
+    let msg: [u8; 10] = [5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90]
+    let want: Target = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 8080 }
+    assert parse_request(msg) == RequestParse.Connect { target: want, consumed: 10 }
+}
+
+test "request parses IPv6 CONNECT" {
+    let msg: [u8; 22] = [
+        5, 1, 0, 4,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        0x01, 0xbb,
+    ]
+    let want: Target = .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 443 }
+    assert parse_request(msg) == RequestParse.Connect { target: want, consumed: 22 }
+}
+
+test "request parses domain CONNECT and reports payload offset" {
+    let msg: [u8; 19] = [
+        5, 1, 0, 3, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 0x00, 0x50, 1, 2, 3,
+    ]
+    let want: Target = .Domain { host: "localhost", port: 80 }
+    assert parse_request(msg) == RequestParse.Connect { target: want, consumed: 16 }
+}
+
+test "request detects truncation at every byte boundary" {
+    let msg: [u8; 22] = [
+        5, 1, 0, 4,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        0x01, 0xbb,
+    ]
+    for n: u64 in 0..22 {
+        assert parse_request(msg[0..n]) == RequestParse.Incomplete
+    }
+}
+
+test "request rejects malformed variants" {
+    let bad_ver: [u8; 10] = [4, 1, 0, 1, 127, 0, 0, 1, 0, 80]
+    assert parse_request(bad_ver) == RequestParse.Malformed
+    let bad_rsv: [u8; 10] = [5, 1, 1, 1, 127, 0, 0, 1, 0, 80]
+    assert parse_request(bad_rsv) == RequestParse.BadReserved
+    let bind_cmd: [u8; 10] = [5, 2, 0, 1, 127, 0, 0, 1, 0, 80]
+    assert parse_request(bind_cmd) == RequestParse.UnsupportedCommand
+    let udp_cmd: [u8; 10] = [5, 3, 0, 1, 127, 0, 0, 1, 0, 80]
+    assert parse_request(udp_cmd) == RequestParse.UnsupportedCommand
+    let bad_atyp: [u8; 4] = [5, 1, 0, 9]
+    assert parse_request(bad_atyp) == RequestParse.UnsupportedAddressType
+    let empty_domain: [u8; 6] = [5, 1, 0, 3, 0, 0]
+    assert parse_request(empty_domain) == RequestParse.InvalidAddress
+}
+
+test "request rejects a non-UTF-8 domain" {
+    let bad_domain: [u8; 8] = [5, 1, 0, 3, 1, 0xff, 0, 80]
+    assert parse_request(bad_domain) == RequestParse.InvalidAddress
+}
+
+test "reply encodings are RFC 1928 shaped" {
+    assert method_reply(true) == [5, 0]
+    assert method_reply(false) == [5, 255]
+    assert reply_bytes(REPLY_SUCCEEDED) == [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    assert reply_bytes(REPLY_NOT_ALLOWED)[1] == 2
+}
+
+test "connect errno maps to the closest reply code" {
+    assert reply_for_errno(std.os.ECONNREFUSED) == REPLY_CONNECTION_REFUSED
+    assert reply_for_errno(std.os.ENETUNREACH) == REPLY_NETWORK_UNREACHABLE
+    assert reply_for_errno(std.os.EHOSTUNREACH) == REPLY_HOST_UNREACHABLE
+    assert reply_for_errno(std.os.ETIMEDOUT) == REPLY_TTL_EXPIRED
+    assert reply_for_errno(std.os.EIO) == REPLY_GENERAL_FAILURE
+}
