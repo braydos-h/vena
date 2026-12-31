@@ -13,7 +13,7 @@ Clang 16+ (as required by Blood) and a working `blood` in `PATH`.
 **Project:** Vena — a Blood-native SOCKS5 CONNECT proxy  
 **Version:** 0.1.0 (report date: 2026-12-31)  
 **License:** MIT  
-**Repository:** local git repository (`main` branch); no public remote has been pushed yet  
+**Repository:** [github.com/braydos-h/vena](https://github.com/braydos-h/vena) (public, `main` branch)  
 **Pinned toolchain:** Blood 0.0.28 (`#de7e0ab5`, store vintage `#b6a0044a`)
 
 ### Executive summary
@@ -125,8 +125,8 @@ python3 bench/compare_proxies.py --build --microsocks /tmp/microsocks/microsocks
 ```
 
 Release status: **0.1.0 — implementation, tests, benchmarks, and comparisons complete**;
-source is committed locally on `main`, with compiled `socks5` and `bench/loadgen/loadgen`
-binaries present in the working tree.
+source is published on `main` at [github.com/braydos-h/vena](https://github.com/braydos-h/vena),
+with compiled `socks5` and `bench/loadgen/loadgen` binaries present in the local working tree.
 
 ## Features
 
