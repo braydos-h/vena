@@ -19,6 +19,76 @@ It is intentionally small and single-purpose: a non-blocking event loop, asynchr
 workers, bounded reusable buffers, Linux zero-copy splice for sustained transfers, destination
 allowlisting, connection limits, and configurable timeouts.
 
+## Quick Start
+
+### Download a prebuilt executable
+
+Prebuilt Linux x86-64 executables are attached to each
+[GitHub release](https://github.com/braydos-h/vena/releases):
+
+```sh
+VERSION=v0.1.0
+curl -fLO "https://github.com/braydos-h/vena/releases/download/${VERSION}/socks5-${VERSION}-linux-x86_64"
+curl -fLO "https://github.com/braydos-h/vena/releases/download/${VERSION}/socks5-${VERSION}-linux-x86_64.sha256"
+sha256sum -c "socks5-${VERSION}-linux-x86_64.sha256"
+chmod +x "socks5-${VERSION}-linux-x86_64"
+mv "socks5-${VERSION}-linux-x86_64" socks5
+./socks5 --version
+```
+
+### Build from source
+
+```sh
+git clone https://github.com/braydos-h/vena.git
+cd vena
+
+blood check
+blood lint
+blood test
+blood build --opt s --lto full -o socks5
+```
+
+A plain `blood build` also works. Release builds use `--opt s --lto full`; this size-optimized
+build matched `--opt 3 --lto full` throughput while reducing binary size by ~35% (448,928 B vs
+686,496 B in the compiler sweep; see [Performance](#performance) and `PERFORMANCE.md`). Build
+the benchmark load generator with `cd bench/loadgen && blood build --opt 3 --lto full -o loadgen`.
+
+### Run the proxy
+
+Start the proxy in one terminal:
+
+```sh
+./socks5 --port 1080
+```
+
+Expected startup line on stderr:
+
+```text
+socks5: listening on 127.0.0.1:1080
+```
+
+Use the proxy from another terminal:
+
+```sh
+curl --socks5-hostname 127.0.0.1:1080 https://example.com/
+curl --socks5 127.0.0.1:1080 http://127.0.0.1:8080/
+```
+
+With authentication enabled (`./socks5 --auth alice:secret`):
+
+```sh
+curl --proxy-user alice:secret --socks5-hostname 127.0.0.1:1080 https://example.com/
+```
+
+`--port 0` lets the OS choose an ephemeral port; the startup line reports the actual port.
+
+To verify a checkout end to end:
+
+```sh
+blood check && blood lint && blood test && python3 tests/test_proxy.py
+python3 bench/run_bench.py --proxy socks5 --size-mb 64 --runs 1 --latency-iters 100 --skip-soak
+```
+
 ## Performance and Feature Comparison
 
 Measured with the same harness on 1 logical vCPU, Linux x86-64 loopback: 256 MiB transfers × 5 runs
@@ -54,6 +124,7 @@ in the cross-server benchmark (145.3 ms/GiB in the 7-run before/after run), down
 
 ## Table of Contents
 
+- [Quick Start](#quick-start)
 - [Performance and Feature Comparison](#performance-and-feature-comparison)
 - [Overview](#overview)
 - [Features](#features)
@@ -209,55 +280,6 @@ flowchart LR
 
 The compiled `socks5` binary is dynamically linked against glibc; build on the target OS/libc
 or use a matching build environment when deploying.
-
-## Quick Start
-
-### Build from source
-
-```sh
-git clone https://github.com/braydos-h/vena.git
-cd vena
-
-blood check
-blood lint
-blood test
-blood build --opt s --lto full -o socks5
-```
-
-A plain `blood build` also works. The release binary in the benchmarks is built with
-`--opt s --lto full`; this size-optimized build matched `--opt 3 --lto full` throughput while
-reducing binary size by ~35% (448,928 B vs 686,496 B in the compiler sweep; see
-[Performance](#performance) and `PERFORMANCE.md`). Build the load generator with
-`cd bench/loadgen && blood build --opt 3 --lto full -o loadgen`.
-
-### Run the proxy
-
-Start the proxy in one terminal:
-
-```sh
-./socks5 --port 1080
-```
-
-Expected startup line on stderr:
-
-```text
-socks5: listening on 127.0.0.1:1080
-```
-
-Use the proxy from another terminal:
-
-```sh
-curl --socks5-hostname 127.0.0.1:1080 https://example.com/
-curl --socks5 127.0.0.1:1080 http://127.0.0.1:8080/
-```
-
-With authentication enabled (`./socks5 --auth alice:secret`):
-
-```sh
-curl --proxy-user alice:secret --socks5-hostname 127.0.0.1:1080 https://example.com/
-```
-
-`--port 0` lets the OS choose an ephemeral port; the startup line reports the actual port.
 
 ## Usage
 
