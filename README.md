@@ -7,6 +7,8 @@
 ![Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-7a1f1f.svg)
 ![RFC 1928](https://img.shields.io/badge/RFC-1928-informational.svg)
 ![Tested on Linux x86-64](https://img.shields.io/badge/tested%20on-Linux%20x86--64-lightgrey.svg)
+  <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
+<img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/4c6403f3-3482-4d16-9266-1a91e5b74aba" />
 
 Vena (Blood package and executable name `socks5`) is a from-scratch RFC 1928 SOCKS5 proxy for
 TCP `CONNECT` tunnels over IPv4, IPv6, and domain names. It is written natively in
