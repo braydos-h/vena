@@ -144,3 +144,35 @@ test "comma separated allow list adds each rule" {
     assert c.allow.rules.len() == 3
     assert c.allow.has_ip_rules
 }
+
+test "auth flags parse single, multiple, colon-password and equals forms" {
+    let none = parse_args([])?
+    assert none.auth.len() == 0
+    assert !none.check_auth("alice", "secret")
+
+    let one = parse_args(["--auth", "alice:secret"])?
+    assert one.auth.len() == 1
+    assert one.check_auth("alice", "secret")
+    assert !one.check_auth("alice", "wrong")
+    assert !one.check_auth("bob", "secret")
+    assert !one.check_auth("ALICE", "secret")
+
+    let multi = parse_args(["--auth=alice:secret", "--auth", "bob:pa:ss"])?
+    assert multi.auth.len() == 2
+    assert multi.check_auth("alice", "secret")
+    assert multi.check_auth("bob", "pa:ss")
+    assert !multi.check_auth("bob", "pa:ss:x")
+}
+
+test "invalid auth flags fail with ConfigError" {
+    assert config_fails(["--auth"])
+    assert config_fails(["--auth", "nocolon"])
+    assert config_fails(["--auth", ":secret"])
+    assert config_fails(["--auth", "user:"])
+    let long_user = "a".repeat(256)
+    let long_pass_user = "u:$long_user"
+    assert config_fails(["--auth", long_pass_user])
+    let long_pass = "p".repeat(256)
+    let user_long_pass = "u:$long_pass"
+    assert config_fails(["--auth", user_long_pass])
+}

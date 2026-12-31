@@ -166,6 +166,25 @@ class SocksClient:
         self.sock.sendall(raw)
         return recv_exact(self.sock, 2)
 
+    def auth_raw(self, raw):
+        self.sock.sendall(raw)
+        return recv_exact(self.sock, 2)
+
+    def authenticate(self, user, password):
+        ub = user.encode("utf-8")
+        pb = password.encode("utf-8")
+        raw = bytes([1, len(ub)]) + ub + bytes([len(pb)]) + pb
+        return self.auth_raw(raw)
+
+    def connect_auth(self, user, password, host, port, methods=(0, 2), atyp=None):
+        m = self.greet(methods)
+        assert m == b"\x05\x02", m
+        a = self.authenticate(user, password)
+        assert a == b"\x01\x00", a
+        r = self.request(host, port, atyp=atyp)
+        assert r[0] == 5 and r[1] == REP_OK, r
+        return r
+
     def request_raw(self, raw):
         self.sock.sendall(raw)
         return recv_exact(self.sock, 10)
@@ -617,6 +636,110 @@ class ProxyTests(unittest.TestCase):
             for t in threads:
                 t.join(timeout=20)
             self.assertEqual(errors, [])
+            px.assert_alive()
+
+    def test_auth_success_ipv4_domain_and_accounts(self):
+        with Proxy("--auth", "alice:secret", "--auth", "bob:pa:ss") as px:
+            c = SocksClient(px.port)
+            c.connect_auth("alice", "secret", "127.0.0.1", self.echo.port)
+            c.sock.sendall(b"auth-ipv4")
+            self.assertEqual(recv_exact(c.sock, 9), b"auth-ipv4")
+            c.close()
+
+            c = SocksClient(px.port)
+            c.connect_auth("bob", "pa:ss", "localhost", self.echo.port, methods=(2,))
+            c.sock.sendall(b"auth-domain")
+            self.assertEqual(recv_exact(c.sock, 11), b"auth-domain")
+            c.close()
+
+    def test_auth_requires_userpass_when_configured(self):
+        with Proxy("--auth", "alice:secret") as px:
+            c = SocksClient(px.port)
+            m = c.greet(methods=(0,))
+            self.assertEqual(m, b"\x05\xff")
+            self.assertEqual(c.sock.recv(1), b"")
+            c.close()
+
+            c = SocksClient(px.port)
+            self.assertEqual(c.greet(methods=(0, 2)), b"\x05\x02")
+            self.assertEqual(c.authenticate("alice", "wrong"), b"\x01\x01")
+            self.assertEqual(c.sock.recv(1), b"")
+            c.close()
+
+            c = SocksClient(px.port)
+            self.assertEqual(c.greet(methods=(2,)), b"\x05\x02")
+            self.assertEqual(c.authenticate("bob", "secret"), b"\x01\x01")
+            self.assertEqual(c.sock.recv(1), b"")
+            c.close()
+
+            # Proxy remains healthy after failed auth attempts.
+            c = SocksClient(px.port)
+            c.connect_auth("alice", "secret", "127.0.0.1", self.echo.port)
+            c.sock.sendall(b"ok")
+            self.assertEqual(recv_exact(c.sock, 2), b"ok")
+            c.close()
+
+    def test_auth_fragmented_and_pipelined(self):
+        with Proxy("--auth", "alice:secret") as px:
+            # Fragmented method + auth exchange.
+            c = SocksClient(px.port)
+            for b in b"\x05\x02\x00\x02":
+                c.sock.sendall(bytes([b]))
+                time.sleep(0.003)
+            self.assertEqual(recv_exact(c.sock, 2), b"\x05\x02")
+            auth = b"\x01\x05alice\x06secret"
+            for b in auth:
+                c.sock.sendall(bytes([b]))
+                time.sleep(0.002)
+            self.assertEqual(recv_exact(c.sock, 2), b"\x01\x00")
+            rep = c.request("127.0.0.1", self.echo.port)
+            self.assertEqual(rep[1], 0)
+            c.sock.sendall(b"frag-auth")
+            self.assertEqual(recv_exact(c.sock, 9), b"frag-auth")
+            c.close()
+
+            # Greeting + auth + request + payload in one write.
+            raw = (
+                b"\x05\x01\x02"
+                + b"\x01\x05alice\x06secret"
+                + bytes([5, 1, 0, 1])
+                + socket.inet_aton("127.0.0.1")
+                + self.echo.port.to_bytes(2, "big")
+                + b"pipe-auth"
+            )
+            s = socket.create_connection(("127.0.0.1", px.port), timeout=5)
+            s.sendall(raw)
+            self.assertEqual(recv_exact(s, 2), b"\x05\x02")
+            self.assertEqual(recv_exact(s, 2), b"\x01\x00")
+            self.assertEqual(recv_exact(s, 10)[1], 0)
+            self.assertEqual(recv_exact(s, 9), b"pipe-auth")
+            s.close()
+
+    def test_auth_malformed_requests(self):
+        cases = [
+            b"\x02\x05alice\x06secret",  # wrong RFC 1929 version
+            b"\x01\x00\x01x",            # zero username length
+            b"\x01\x01a\x00",            # zero password length
+            b"\x01\x01\xff\x01p",       # non-UTF-8 username
+        ]
+        with Proxy("--auth", "alice:secret") as px:
+            for auth in cases:
+                c = SocksClient(px.port)
+                self.assertEqual(c.greet(methods=(2,)), b"\x05\x02")
+                self.assertEqual(c.auth_raw(auth), b"\x01\x01")
+                self.assertEqual(c.sock.recv(1), b"")
+                c.close()
+            # Truncated auth followed by disconnect does not break the proxy.
+            c = SocksClient(px.port)
+            self.assertEqual(c.greet(methods=(2,)), b"\x05\x02")
+            c.sock.sendall(b"\x01\x05al")
+            c.close()
+            time.sleep(0.05)
+            c = SocksClient(px.port)
+            c.connect_auth("alice", "secret", "127.0.0.1", self.echo.port)
+            c.sock.sendall(b"alive")
+            self.assertEqual(recv_exact(c.sock, 5), b"alive")
+            c.close()
             px.assert_alive()
 
     def test_resource_cleanup_file_descriptors(self):

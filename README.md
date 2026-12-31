@@ -20,11 +20,11 @@ configurable timeouts.
 ## Performance and Feature Comparison
 
 Measured with the same harness on 1 logical CPU, Linux x86-64 loopback: 256 MiB transfers × 5 runs,
-no authentication, 1,000 concurrent-tunnel capacity test. Raw data: `bench/server_benchmarks.json`.
+no-auth benchmark configuration, 1,000 concurrent-tunnel capacity test. Raw data: `bench/server_benchmarks.json`.
 
 | Project | Language / License | Throughput (up / down) | CONNECT latency | RSS / tunnel | Binary | Core (CONNECT, IPv4/6, DNS) | UDP | Auth | Dest. ACL |
 |---|---|---|---:|---:|---:|:---:|:---:|:---:|:---:|
-| **Vena (this repo)** | Blood / MIT | 13.18 / 12.54 Gbps | **243.7 µs** | **1.43 KiB** | 441 KB | ✅ | ❌ | ❌ | ✅ |
+| **Vena (this repo)** | Blood / MIT | 13.35 / 13.66 Gbps | **243.8 µs** | **1.93 KiB** | 445 KB | ✅ | ❌ | ✅ | ✅ |
 | [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 8.19 / 10.61 Gbps | 266.6 µs | 17.28 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
 | [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | 15.69 / 16.01 Gbps | 298.9 µs | 4.31 KiB | 191 KB | ✅ | ✅ | ✅ | ❌ |
 | [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | 12.02 / 13.43 Gbps | 301.8 µs | 19.56 KiB | 384 KB | ✅ | ✅ | ✅ | ✅ |
@@ -33,9 +33,9 @@ no authentication, 1,000 concurrent-tunnel capacity test. Raw data: `bench/serve
 | [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | 6.96 / 9.42 Gbps | 277.9 µs | 20.95 KiB | 3.23 MB | ✅ | ✅ | ✅ | ✅ (API) |
 | [GOST](https://github.com/go-gost/gost) | Go / MIT | 9.48 / 10.20 Gbps | 493.0 µs | 47.42 KiB | 49.9 MB | ✅ | ✅ | ✅ | ✅ |
 
-✅ supported · ❌ not supported · Auth = user/password auth · Dest. ACL = destination allow/deny policy (API = programmatic hook).
+✅ supported · ❌ not supported · Auth = RFC 1929 username/password auth · Dest. ACL = destination allow/deny policy (API = programmatic hook).
 
-All rows: 256 MiB × 5 runs, same harness, no-auth, 1,000-tunnel capacity test
+All rows: 256 MiB × 5 runs, same harness, auth disabled, 1,000-tunnel capacity test
 (`bench/server_benchmarks.json`). Upload uses fixed-length sink acknowledgements. Go/Rust rows
 use minimal wrappers/upstream examples; binary sizes include them. Vena's separate full run is in
 `bench/results.json`; single-core results vary by a few percent run to run.
@@ -68,9 +68,10 @@ use minimal wrappers/upstream examples; binary sizes include them. Vena's separa
 
 ## Overview
 
-Vena accepts SOCKS5 client connections, negotiates no-authentication access, parses `CONNECT`
-requests, resolves domain targets without blocking the event loop, dials the upstream host
-non-blockingly, and relays bytes in both directions with TCP half-close support.
+Vena accepts SOCKS5 client connections, negotiates no-auth or RFC 1929 username/password
+authentication, parses `CONNECT` requests, resolves domain targets without blocking the event
+loop, dials the upstream host non-blockingly, and relays bytes in both directions with TCP
+half-close support.
 
 The project targets environments where a small, auditable, low-overhead SOCKS5 hop is useful:
 local development, bastion/loopback forwarding, test harnesses, or trusted private networks.
@@ -83,16 +84,17 @@ Current status: **v0.1.0**, tested on Linux x86-64 with Blood 0.0.28. See
 
 ## Features
 
-- ✅ RFC 1928 no-auth `CONNECT` for IPv4, IPv6, and domain names
+- ✅ RFC 1928 `CONNECT` for IPv4, IPv6, and domain names
+- ✅ Optional RFC 1929 username/password authentication (`--auth USER:PASS`, repeatable)
 - ✅ Partial reads/writes, pipelined requests and payloads, TCP half-close forwarding
 - ✅ Malformed input rejection with RFC reply codes; `BIND`/UDP rejected with `0x07`
 - ✅ Default `127.0.0.1:1080`; IPv4 and IPv6 listeners (`IPV6_V6ONLY` on IPv6)
 - ✅ Single `std.sys.Poll` event loop; non-blocking dials with multi-address fallback
 - ✅ Two DNS worker threads; blocking `getaddrinfo` never stalls the relay loop
 - ✅ `--max-conns`, handshake/connect/idle timeouts, destination allowlist (`--allow`)
-- ✅ Bounded lazy-pooled buffers: 512 B handshake, 64 KiB relay per active direction
+- ✅ Bounded lazy-pooled buffers: 640 B handshake, 64 KiB relay per active direction
 - ✅ Generation-tagged poll tokens, listener error backoff, full fd/timer/buffer cleanup
-- ✅ 21 Blood unit tests + 27 Python integration tests; native Blood load generator
+- ✅ 26 Blood unit tests + 31 Python integration tests; native Blood load generator
 
 ## Architecture
 
@@ -107,14 +109,14 @@ flowchart LR
 
     subgraph vena[Vena process]
         listener --> poll["std.sys.Poll event loop<br/>epoll / kqueue / WSAPoll"]
-        poll --> handshake["Handshake state machine<br/>greeting and CONNECT request"]
+        poll --> handshake["Handshake state machine<br/>greeting, auth, CONNECT request"]
         handshake --> allow["Destination allowlist<br/>host / subdomain / CIDR / port"]
         allow --> relay["Relay state machine<br/>stop-and-wait per direction"]
         relay --> upstream["Upstream TCP socket"]
         timers["TimerHeap<br/>handshake / connect / idle"] --> poll
-        small["Small buffer pool<br/>512 B buffers"] <--> handshake
+        small["Small buffer pool<br/>640 B buffers"] <--> handshake
         big["Relay buffer pool<br/>64 KiB buffers"] <--> relay
-        config["CLI configuration"] --> handshake
+        config["CLI config + credentials"] --> handshake
         req["Bounded request channel"]
         handshake -.->|"domain lookup"| req
     end
@@ -132,9 +134,10 @@ flowchart LR
 
 1. The listener accepts non-blocking client sockets (`accept_nonblocking`), allocates a
    connection slot, and registers the socket for readability.
-2. The handshake state machine parses the greeting and selects no-auth (`0x00`), or replies
-   `05 FF` and closes. It then parses a `CONNECT` request and returns an RFC reply code on
-   invalid or unsupported requests.
+2. The handshake state machine parses the greeting and selects no-auth (`0x00`) when no
+   credentials are configured, or RFC 1929 username/password (`0x02`) when `--auth` is present;
+   otherwise it replies `05 FF` and closes. After optional auth sub-negotiation it parses a
+   `CONNECT` request and returns an RFC reply code on invalid or unsupported requests.
 3. Numeric targets go directly to the dial path. Domain targets are checked against hostname
    rules and, if needed, queued to a DNS worker; resolved IPs are filtered against IP rules and
    tried in order.
@@ -155,8 +158,9 @@ flowchart LR
 - **Timers:** handshake/connect deadlines are armed once; relay idle time is checked lazily when
   the timer fires and extended from the last activity timestamp.
 - **Buffer pools:** relay buffers are 65,536 bytes; retained relay buffers are capped at
-  `min(2 × max-conns, 128)` (8 MiB maximum). Small 512-byte buffers are capped at
-  `min(2 × max-conns + 8, 4096)` (about 2 MiB maximum).
+  `min(2 × max-conns, 128)` (8 MiB maximum). Small 640-byte buffers (enough for the maximum
+  513-byte RFC 1929 auth request) are capped at `min(2 × max-conns + 8, 4096)` (about 2.5 MiB
+  maximum).
 - **DNS queue:** request channel capacity is `min(max-conns, 1024)`; a full or closed channel
   produces a SOCKS general-failure reply. DNS queue capacity and worker count are compile-time
   constants in `dns.blood` (2 workers) and `proxy.blood`.
@@ -216,6 +220,12 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 curl --socks5 127.0.0.1:1080 http://127.0.0.1:8080/
 ```
 
+With authentication enabled (`./socks5 --auth alice:secret`):
+
+```sh
+curl --proxy-user alice:secret --socks5-hostname 127.0.0.1:1080 https://example.com/
+```
+
 `--port 0` lets the OS choose an ephemeral port; the startup line reports the actual port.
 
 ## Usage
@@ -230,6 +240,7 @@ socks5 [options]
 |---|---|---|
 | `-l, --listen ADDR` | `127.0.0.1` | Bind address: IPv4 or IPv6 literal, or `localhost` (mapped to `127.0.0.1`) |
 | `-p, --port PORT` | `1080` | Bind port (`0` chooses an ephemeral port) |
+| `--auth USER:PASS` | disabled | Require RFC 1929 username/password authentication; repeatable. Enables auth and disables no-auth. User/password each 1–255 bytes; split at first `:`. |
 | `--max-conns N` | `1024` | Concurrent connection limit, `1..1,000,000`; excess connections are accepted and immediately closed |
 | `--handshake-timeout S` | `10` | Seconds from accept to completed greeting/request; `0` disables |
 | `--connect-timeout S` | `10` | Seconds covering DNS wait plus all upstream connect attempts; `0` disables |
@@ -298,6 +309,12 @@ Restrict destinations and tune operational limits:
   --allow '*.example.com:443,10.0.0.0/8,127.0.0.1:8080'
 ```
 
+Username/password authentication (multiple accounts allowed):
+
+```sh
+./socks5 --auth 'alice:secret' --auth 'bob:another-pass' --allow '*.example.com:443'
+```
+
 Ephemeral port for tests and local tooling:
 
 ```sh
@@ -313,6 +330,9 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 # Resolve target hostnames locally (client sends IPv4/IPv6 CONNECT)
 curl --socks5 127.0.0.1:1080 http://127.0.0.1:8080/
+
+# With --auth enabled, supply --proxy-user USER:PASS (or -U USER:PASS)
+curl --proxy-user alice:secret --socks5-hostname 127.0.0.1:1080 https://example.com/
 ```
 
 ## Configuration
@@ -325,7 +345,7 @@ Compile-time constants that require a rebuild to change:
 | Constant | Value | Location | Purpose |
 |---|---|---|---|
 | `RELAY_BUFFER_BYTES` | `65_536` | `proxy.blood` | Per-direction relay buffer size while data is in flight |
-| `SMALL_BUFFER_BYTES` | `512` | `proxy.blood` | Handshake/pipelining buffer size per connection |
+| `SMALL_BUFFER_BYTES` | `640` | `proxy.blood` | Handshake/auth/pipelining buffer size per connection |
 | `LISTENER_RETRY_NS` | `100_000_000` | `proxy.blood` | Delay before retrying the listener after accept errors |
 | DNS worker count | `2` spawned in `run_loop` | `proxy.blood` / `dns.blood` | Dedicated blocking resolver threads |
 | `DNS_QUEUE_CAPACITY` | `1024` | `dns.blood` | Upper bound for queued DNS requests |
@@ -334,10 +354,19 @@ Compile-time constants that require a rebuild to change:
 
 ### Greeting and authentication
 
-- Client sends `VER=5`, `NMETHODS` (`1..255`), and methods.
-- If `0x00` (no authentication) is offered, Vena replies `05 00` and proceeds to the request.
-- If no acceptable method is offered, Vena replies `05 FF` and closes.
-- Invalid version or `NMETHODS=0` closes the connection without a reply.
+- Client sends `VER=5`, `NMETHODS` (`1..255`), and offered methods.
+- **Default (no `--auth`):** if `0x00` (no authentication) is offered, Vena replies `05 00` and
+  proceeds to the request.
+- **Auth enabled (`--auth USER:PASS`):** no-auth is disabled; if `0x02` (username/password) is
+  offered, Vena replies `05 02` and enters RFC 1929 sub-negotiation. Otherwise it replies
+  `05 FF` and closes.
+- Invalid greeting version or `NMETHODS=0` closes the connection without a reply.
+- **RFC 1929 exchange (when auth is enabled):** client sends
+  `VER=1, ULEN, UNAME, PLEN, PASSWD` (`ULEN`/`PLEN` are `1..255`, UTF-8 fields). Vena compares
+  the username and password against all configured `--auth` accounts without early exit and
+  replies `01 00` on success or `01 01` on mismatch/malformed input; failure closes the
+  connection. Auth must complete before a `CONNECT` request is accepted.
+- Username/password fields are sent in cleartext by RFC 1929; Vena does not encrypt them.
 
 ### Request and replies
 
@@ -377,20 +406,20 @@ Reproduce with `python3 bench/run_bench.py --build`.
 
 | Metric | Result |
 |---|---|
-| Binary size | 440,736 bytes (430.4 KiB) |
+| Binary size | 444,832 bytes (434.4 KiB) |
 | Idle RSS / open file descriptors | 2,220 KiB / 6 |
-| Upload throughput, 256 MiB × 3 | **12.46 Gbps mean** (range 11.53–13.80; aggregate 12.39) |
-| Download throughput, 256 MiB × 3 | **13.11 Gbps mean** (range 12.78–13.50; aggregate 13.10) |
-| Proxy CPU during transfer | 63.5% of one core upload / 61.0% download; ~440 / ~400 proxy CPU-ms per GiB |
-| Peak RSS during 256 MiB transfer | 2,348 KiB |
-| Parallel upload, 4 × 64 MiB streams | 11.49 Gbps aggregate (single-core contention) |
-| SOCKS5 CONNECT latency, 200 sequential | **245.8 µs mean**, 240.8 median, 288.0 p95, 309.5 p99 |
-| Direct TCP connect baseline | 52.2 µs mean (proxy adds ~193.6 µs for accept, greeting, request, upstream dial) |
-| Tunnel echo RTT, 64 B payload, 400 samples | **49.8 µs mean**, 49.2 median, 59.5 p95, 70.1 p99 |
-| 1,000 concurrent established tunnels | **178.5 ms** (5,603 tunnels/s), 0 failed |
-| Peak RSS at 1,000 tunnels | 3,644 KiB (~1.43 KiB per idle tunnel over idle RSS) |
+| Upload throughput, 256 MiB × 3 | **13.45 Gbps mean** (range 13.23–13.61; aggregate 13.45) |
+| Download throughput, 256 MiB × 3 | **12.64 Gbps mean** (range 12.14–13.05; aggregate 12.63) |
+| Proxy CPU during transfer | 62.6% of one core upload / 58.8% download; ~400 / ~400 proxy CPU-ms per GiB |
+| Peak RSS during 256 MiB transfer | 2,352 KiB |
+| Parallel upload, 4 × 64 MiB streams | 10.96 Gbps aggregate (single-core contention) |
+| SOCKS5 CONNECT latency, 200 sequential | **265.5 µs mean**, 242.8 median, 348.0 p95, 746.1 p99 |
+| Direct TCP connect baseline | 61.7 µs mean (proxy adds ~203.7 µs for accept, greeting, request, upstream dial) |
+| Tunnel echo RTT, 64 B payload, 400 samples | **49.0 µs mean**, 48.4 median, 58.5 p95, 75.6 p99 |
+| 1,000 concurrent established tunnels | **178.4 ms** (5,604 tunnels/s), 0 failed |
+| Peak RSS at 1,000 tunnels | 4,132 KiB (~1.93 KiB per idle tunnel over idle RSS) |
 | File descriptors at 1,000 tunnels / after close | 2,006 / 6 (idle baseline) |
-| 5 s mixed soak, 4 workers | 32,007 operations (~6,401 ops/s), 0 errors; fds 6 → 6; RSS 2,200 → 2,280 KiB |
+| 5 s mixed soak, 4 workers | 31,815 operations (~6,362 ops/s), 0 errors; fds 6 → 6; RSS 2,224 → 2,308 KiB |
 
 Methodology notes:
 
@@ -401,18 +430,20 @@ Methodology notes:
   established tunnels that complete a 64-byte echo and remain open.
 - CPU time is read from `/proc/<pid>/stat`; RSS/HWM from `/proc/<pid>/status`; descriptors from
   `/proc/<pid>/fd`.
-- A build-flag sweep on the same single-core workload found `--opt s --lto full` at 440,736 B
-  with comparable throughput to the larger `--opt 3 --lto full` build (674,208 B), so the
-  size-optimized build is used for releases.
+- A build-flag sweep on the same single-core workload found `--opt s --lto full` (currently
+  444,832 B with auth support) had comparable throughput to the larger `--opt 3 --lto full`
+  build (674,208 B), so the size-optimized build is used for releases.
+- Benchmarks run with authentication disabled so results measure the relay path; auth adds a
+  short RFC 1929 exchange before `CONNECT`.
 - A buffer-size sweep measured higher throughput with larger buffers (up to 64–128 KiB) at the
   cost of per-tunnel memory; 64 KiB was selected as the balance, with lazy release when buffers
   drain.
 
 ## Comparison with Other SOCKS5 Servers
 
-Feature support for other projects is summarized in the
-[top comparison table](#performance-and-feature-comparison). Only Vena and microsocks were
-benchmarked with this repository's harness; the detailed same-machine measurement follows.
+Feature support and performance for all projects are summarized in the
+[top comparison table](#performance-and-feature-comparison). All rows were measured with this
+repository's harness; the detailed Vena vs microsocks measurement follows.
 
 ### Head-to-head: Vena vs microsocks
 
@@ -423,24 +454,24 @@ TCP half-close can be compared fairly. Raw data: `bench/server_benchmarks.json`.
 | Metric | Vena (Blood) | microsocks (C) |
 |---|---|---|
 | Build | Blood 0.0.28 `--opt s --lto full` | `cc -O2 -pthread -std=c99 ...` + `strip` |
-| Binary size (dynamic) | 440,736 B (431 KiB) | **23,040 B (22.5 KiB)** |
-| Idle RSS / fds | 2,280 KiB / 6 | **2,028 KiB / 4** |
-| Upload, 256 MiB × 5 (fixed ack) | **13.18 Gbps mean** (12.29–13.67) | 8.19 Gbps mean (7.75–8.45) |
-| Download, 256 MiB × 5 | **12.54 Gbps mean** (11.93–13.84) | 10.61 Gbps mean (10.46–10.80) |
-| CONNECT latency, 200 attempts | **243.7 µs mean**, 238.5 median, 284.2 p95 | 266.6 µs mean, 262.0 median, 336.9 p95 |
-| Echo RTT, 64 B, 400 samples | 46.7 µs mean, 44.1 median, 59.8 p95 | 44.2 µs mean, **42.6 median**, 58.8 p95 |
-| 1,000 concurrent tunnels | **179.2 ms** (5,579/s), peak RSS **3,644 KiB** | 206.6 ms (4,840/s), peak RSS 19,232 KiB |
-| Memory per idle tunnel over idle | **1.43 KiB** | 17.28 KiB |
-| RSS after closing 1,000 tunnels | **3,716 KiB** | 15,232 KiB |
+| Binary size (dynamic) | 444,832 B (434 KiB) | **23,040 B (22.5 KiB)** |
+| Idle RSS / fds | 2,284 KiB / 6 | **2,028 KiB / 4** |
+| Upload, 256 MiB × 5 (fixed ack) | **13.35 Gbps mean** (11.41–14.58) | 8.19 Gbps mean (7.75–8.45) |
+| Download, 256 MiB × 5 | **13.66 Gbps mean** (12.89–14.39) | 10.61 Gbps mean (10.46–10.80) |
+| CONNECT latency, 200 attempts | **243.8 µs mean**, 237.6 median, 289.4 p95 | 266.6 µs mean, 262.0 median, 336.9 p95 |
+| Echo RTT, 64 B, 400 samples | 46.1 µs mean, 44.8 median, 60.5 p95 | 44.2 µs mean, **42.6 median**, 58.8 p95 |
+| 1,000 concurrent tunnels | **173.3 ms** (5,770/s), peak RSS **4,152 KiB** | 206.6 ms (4,840/s), peak RSS 19,232 KiB |
+| Memory per idle tunnel over idle | **1.93 KiB** | 17.28 KiB |
+| RSS after closing 1,000 tunnels | **4,220 KiB** | 15,232 KiB |
 | Destination allowlist / half-close / configurable timeouts | **Yes / Yes / Yes** | No / No / relay `-t` only |
-| User/password authentication | No | **Yes** (plus auth-once) |
+| User/password authentication | **Yes (RFC 1929, multiple accounts)** | **Yes** (plus auth-once) |
 | UDP / BIND | No | No |
 
 Summary: Vena has higher measured single-stream throughput and lower per-tunnel memory, plus
-destination allowlisting, async DNS, explicit timeouts, and half-close forwarding. Microsocks
-has a smaller binary, slightly lower idle RSS, slightly lower median echo RTT, and built-in
-user/password authentication that Vena does not implement. Both are single-purpose TCP
-`CONNECT` proxies without UDP/BIND support.
+RFC 1929 user/password authentication, destination allowlisting, async DNS, explicit timeouts,
+and half-close forwarding. Microsocks has a smaller binary, slightly lower idle RSS, and
+slightly lower median echo RTT. Both are single-purpose TCP `CONNECT` proxies without UDP/BIND
+support.
 
 Reproduce the comparison:
 
@@ -470,21 +501,23 @@ Validation status for this revision:
 |---|---|
 | `blood check` | pass |
 | `blood lint` | 0 findings |
-| `blood test --all-reaching` | 21/21 tests passed |
-| `python3 tests/test_proxy.py` | 27/27 tests passed |
+| `blood test --all-reaching` | 26/26 tests passed |
+| `python3 tests/test_proxy.py` | 31/31 tests passed |
 | Benchmark smoke run | completed, 0 errors, no fd leak |
 
 What the test suites cover:
 
 - **Blood unit tests (`protocol_tests.blood`, `config_tests.blood`):** greeting/request parsing
-  at every byte boundary, malformed versions/reserved fields/commands/address types, non-UTF-8
-  domains, reply encodings, errno-to-reply mapping, defaults, every CLI option form, invalid
-  values, host/suffix/CIDR/port rules, IPv6 rules, and wildcard/zero-prefix matching.
+  at every byte boundary, RFC 1929 username/password parsing and truncation/malformed cases,
+  method selection, reply encodings, errno-to-reply mapping, defaults, every CLI option form,
+  `--auth` parsing/credential matching (including multiple accounts and colon passwords),
+  invalid values, host/suffix/CIDR/port rules, IPv6 rules, and wildcard/zero-prefix matching.
 - **Python integration tests (`tests/test_proxy.py`):** IPv4/domain/IPv6 `CONNECT`, IPv6
   listener, fragmented handshakes, pipelined greeting + request + payload, no-acceptable-auth
-  rejection, bad version/zero methods, unsupported commands/ATYP, malformed requests,
-  mid-handshake disconnects, connection refused, DNS failure, allowlist enforcement and
-  resolved-IP filtering, IPv6 allow rules, half-close, target-sends-then-closes, connection
+  rejection, bad version/zero methods, RFC 1929 auth success/failure, multiple accounts,
+  fragmented/pipelined auth, malformed auth requests, unsupported commands/ATYP, malformed
+  requests, mid-handshake disconnects, connection refused, DNS failure, allowlist enforcement
+  and resolved-IP filtering, IPv6 allow rules, half-close, target-sends-then-closes, connection
   limit, handshake/idle/connect timeouts and `0` disabling, concurrent full-duplex tunnels,
   default localhost binding, and fd cleanup after mixed traffic.
 
@@ -497,8 +530,8 @@ workflow; validation is performed by running the commands above locally.
 ```text
 .
 ├── main.blood              # CLI entry point and --help/--version handling
-├── config.blood            # Argument parsing, allowlist parser and matcher
-├── protocol.blood          # RFC 1928 greeting/request parsing and reply encoders
+├── config.blood            # Argument/auth parsing, allowlist parser and matcher
+├── protocol.blood          # RFC 1928/1929 greeting, auth, request parsing and reply encoders
 ├── proxy.blood             # Event loop, connection state machine, relay, timers, pools
 ├── dns.blood               # DNS worker loop and request/response channel protocol
 ├── protocol_tests.blood    # Blood unit tests for protocol parsing/replies
@@ -510,7 +543,8 @@ workflow; validation is performed by running the commands above locally.
 │   ├── run_bench.py        # Throughput, latency, capacity, memory, soak benchmark suite
 │   ├── compare_proxies.py  # Head-to-head harness (Vena vs microsocks)
 │   ├── results.json        # Latest Vena benchmark results
-│   ├── comparison.json     # Latest Vena vs microsocks comparison results
+│   ├── server_benchmarks.json # All measured servers (raw data + methodology)
+│   ├── comparison.json     # Earlier Vena vs microsocks comparison results
 │   └── loadgen/            # Native Blood load generator/sink/source package
 │       ├── main.blood
 │       └── package.blood
@@ -556,17 +590,23 @@ Operational notes:
 
 - Raise the process file-descriptor limit (`LimitNOFILE=`) above roughly `2 × max-conns + 16`
   when increasing `--max-conns`.
-- Keep the listener on loopback or behind a firewall/VPN. Vena does not provide authentication
-  or encryption.
+- Keep the listener on loopback or behind a firewall/VPN. `--auth` provides RFC 1929
+  username/password authentication but no transport encryption.
 - There is no graceful drain phase on `SIGTERM`/`SIGINT`; the process terminates and the kernel
   closes sockets. Restart behavior should account for dropped in-flight tunnels.
 
 ## Security Considerations
 
-- **No authentication and no transport encryption.** Anyone who can connect to the listener can
-  use the proxy to reach any destination allowed by the rules. The default `127.0.0.1` binding
-  and `--allow` rules are the intended controls. Do not expose the listener directly to the
+- **Cleartext credentials and no transport encryption.** Optional `--auth USER:PASS` enables
+  RFC 1929 username/password authentication, but RFC 1929 sends credentials in cleartext over
+  the TCP connection and Vena does not provide TLS/encryption. Use loopback, a VPN, or an
+  encrypted tunnel for untrusted networks, and combine `--auth` with `--allow`. Without
+  `--auth`, anyone who can connect can use the proxy. Do not expose the listener directly to the
   public internet.
+- **Credential handling.** `--auth` values are visible in the process command line to local
+  users (`ps`), so avoid passing reusable production secrets on shared hosts. Credentials are
+  compared against all accounts without early exit, but there is no rate limiting, lockout, or
+  audit logging. Failed auth closes the connection with `01 01`.
 - **Destination policy is not a sandbox.** Hostname rules trust DNS resolution for that name; if
   stricter control is required, use IP/CIDR rules, which filter resolved answers for domains not
   matched by name.
@@ -587,8 +627,11 @@ Operational notes:
 ## Known Limitations
 
 - **TCP `CONNECT` only.** `BIND` and `UDP ASSOCIATE` are rejected with reply `0x07`.
-- **No authentication.** Only the no-auth method (`0x00`) is accepted; all other methods result
-  in `05 FF`. User/password (RFC 1929) is not implemented.
+- **Authentication limits.** Only no-auth (`0x00`) and RFC 1929 username/password (`0x02`) are
+  supported. RFC 1929 credentials are sent in cleartext (no TLS), accounts are configured via
+  repeatable `--auth USER:PASS` flags (no config file/user database/live reload), and there is
+  no rate limiting or lockout. When no `--auth` is configured, no-auth is accepted and other
+  methods get `05 FF`.
 - **Single-threaded relay loop.** One process uses one CPU core for socket I/O. There is no
   `SO_REUSEPORT` multi-reactor mode; run separate processes on separate listeners if needed.
 - **DNS worker model.** Two fixed worker threads call the OS resolver (`getaddrinfo`); blocking
@@ -618,35 +661,36 @@ Operational notes:
 | **Toolchain pin** | Blood 0.0.28 (`#de7e0ab5`, store vintage `#b6a0044a`) |
 
 **Executive summary.** Vena is a complete, working SOCKS5 TCP `CONNECT` proxy written natively
-in Blood. It implements RFC 1928 no-auth `CONNECT` for IPv4, IPv6, and domains; an event-driven
-`std.sys.Poll` loop with non-blocking dials; asynchronous DNS worker threads; bounded reusable
-buffers; destination allowlisting; connection limits; and configurable handshake/connect/idle
-timeouts. It passes 21 Blood unit tests and 27 integration tests with clean `blood check` and
-`blood lint`.
+in Blood. It implements RFC 1928 `CONNECT` for IPv4, IPv6, and domains with no-auth or RFC 1929
+username/password authentication; an event-driven `std.sys.Poll` loop with non-blocking dials;
+asynchronous DNS worker threads; bounded reusable buffers; destination allowlisting; connection
+limits; and configurable handshake/connect/idle timeouts. It passes 26 Blood unit tests and 31
+integration tests with clean `blood check` and `blood lint`.
 
 **Measured highlights** (1 logical CPU, Linux x86-64 loopback; full tables in
 [Performance](#performance) and raw `bench/results.json`):
 
-- 12.46 Gbps mean upload and 13.11 Gbps mean download on 256 MiB transfers; ~400–440 proxy
-  CPU-ms per GiB; 2,348 KiB peak RSS during transfer.
-- 245.8 µs mean SOCKS5 `CONNECT` latency; 49.8 µs mean 64-byte tunnel echo RTT.
-- 1,000 concurrent tunnels established in 178.5 ms with 0 failures, 1.43 KiB RSS per idle
+- 13.45 Gbps mean upload and 12.64 Gbps mean download on 256 MiB transfers; ~400 proxy CPU-ms
+  per GiB; 2,352 KiB peak RSS during transfer.
+- 265.5 µs mean SOCKS5 `CONNECT` latency; 49.0 µs mean 64-byte tunnel echo RTT.
+- 1,000 concurrent tunnels established in 178.4 ms with 0 failures, 1.93 KiB RSS per idle
   tunnel, and descriptor count returning to the 6-fd idle baseline after close.
-- 5-second mixed soak: 32,007 operations, 0 errors, no fd leak.
-- Release binary: 440,736 bytes (`--opt s --lto full`).
+- 5-second mixed soak: 31,815 operations, 0 errors, no fd leak.
+- Release binary: 444,832 bytes (`--opt s --lto full`).
 
-**Competitive position.** Against microsocks on the same machine, Vena measured higher upload and
-download throughput, lower per-tunnel memory, and lower peak RSS at 1,000 tunnels, while
-microsocks has a 23 KB binary, lower idle RSS, and user/password authentication. Compared with
-HevSocks5Server, 3proxy, go-socks5, fast-socks5, and GOST, Vena is deliberately narrower:
-single-purpose CONNECT-only TCP proxying rather than a multi-protocol platform or embeddable
-library (see [Comparison with Other SOCKS5 Servers](#comparison-with-other-socks5-servers)).
+**Competitive position.** Across the tested servers, Vena had the lowest CONNECT latency and
+per-tunnel memory, with Go implementations faster on single-stream throughput due to zero-copy
+splice; microsocks has a smaller binary and lower idle RSS. Compared with HevSocks5Server,
+3proxy, go-socks5, fast-socks5, and GOST, Vena is deliberately narrower: single-purpose
+CONNECT-only TCP proxying rather than a multi-protocol platform or embeddable library (see
+[Performance and Feature Comparison](#performance-and-feature-comparison)).
 
-**Risks and status.** Vena has no authentication or encryption and should be restricted to
-trusted networks/loopback with firewall and `--allow` controls. UDP/BIND, auth, graceful drain,
-and multi-core relay reactors are not implemented. Release status: **0.1.0 — implementation,
-tests, benchmarks, and comparisons complete**; source is published on `main`, with raw measured
-results in `bench/results.json` and `bench/comparison.json`.
+**Risks and status.** Vena offers optional RFC 1929 username/password authentication but no
+transport encryption, so it should be restricted to trusted networks/loopback with firewall,
+`--auth`, and `--allow` controls. UDP/BIND, TLS/encryption, graceful drain, and multi-core relay
+reactors are not implemented. Release status: **0.1.0 — implementation, tests, benchmarks, and
+comparisons complete**; source is published on `main`, with raw measured results in
+`bench/results.json`, `bench/server_benchmarks.json`, and `bench/comparison.json`.
 
 ## Contributing
 

@@ -7,9 +7,10 @@ namespace socks5
 const LISTENER_TOKEN_RAW: u64 = 1
 /// Waker token for DNS worker completion notifications (high word 0xfffffffd, outside timers).
 const WAKE_TOKEN_RAW: u64 = 18_446_744_069_414_584_321
-/// Small handshake buffers: enough for any greeting (257 bytes) or request (262 bytes) plus
-/// pipelined payload, while keeping idle half-open connections cheap.
-const SMALL_BUFFER_BYTES: u64 = 512
+/// Small handshake buffers: enough for any greeting (257 bytes), RFC 1929 auth request
+/// (513 bytes), or CONNECT request (262 bytes) plus pipelined payload, while keeping idle
+/// half-open connections cheap.
+const SMALL_BUFFER_BYTES: u64 = 640
 /// Fixed relay buffer size per direction. Two buffers exist per established tunnel at most.
 const RELAY_BUFFER_BYTES: u64 = 65_536
 const NO_FD: i32 = -1
@@ -21,6 +22,8 @@ const LISTENER_RETRY_NS: u64 = 100_000_000
 enum Phase {
     Greeting
     GreetingFlush
+    Authenticating
+    AuthFlush
     Request
     Resolving
     Connecting
@@ -37,6 +40,7 @@ struct Conn {
     in_off: u64,
     out_off: u64,
     close_after_flush: bool,
+    selected_method: u8,
     client_registered: bool,
     client_read: bool,
     client_write: bool,
@@ -64,6 +68,7 @@ priv fn Conn.new(client_fd: i32, move in_data: std.bytes.Bytes, move out_data: s
         in_off: 0,
         out_off: 0,
         close_after_flush: false,
+        selected_method: METHOD_NO_ACCEPTABLE,
         client_registered: true,
         client_read: true,
         client_write: false,
@@ -507,15 +512,52 @@ priv fn pump_handshake(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool 
                 match parse_greeting(c.in_data.view_of()) {
                     .Incomplete => return true,
                     .Malformed => return false,
-                    .Complete { accepted, consumed } => {
+                    .Complete { no_auth, user_pass, consumed } => {
+                        let auth_required: bool = s.cfg.auth.len() > 0
+                        let method: u8 = select_method(auth_required, no_auth, user_pass)
                         c.in_data.consume(consumed)
-                        c.out_data.push_bytes(method_reply(accepted))
+                        c.out_data.push_bytes(method_reply(method))
+                        c.selected_method = method
                         c.phase = .GreetingFlush
-                        c.close_after_flush = !accepted
+                        c.close_after_flush = method == METHOD_NO_ACCEPTABLE
                     },
                 }
             },
             .GreetingFlush => {
+                match flush_to_client(mut c) {
+                    .Done => {
+                        if c.close_after_flush {
+                            return false
+                        }
+                        if c.selected_method == METHOD_USER_PASS {
+                            c.phase = .Authenticating
+                        } else {
+                            c.phase = .Request
+                        }
+                    },
+                    .Moved { n: _ } => return true,
+                    .Blocked => return true,
+                    .Failed => return false,
+                }
+            },
+            .Authenticating => {
+                match parse_userpass(c.in_data.view_of()) {
+                    .Incomplete => return true,
+                    .Malformed => {
+                        c.out_data.push_bytes(auth_reply(false))
+                        c.phase = .AuthFlush
+                        c.close_after_flush = true
+                    },
+                    .Complete { user, pass, consumed } => {
+                        c.in_data.consume(consumed)
+                        let ok: bool = s.cfg.check_auth(user, pass)
+                        c.out_data.push_bytes(auth_reply(ok))
+                        c.phase = .AuthFlush
+                        c.close_after_flush = !ok
+                    },
+                }
+            },
+            .AuthFlush => {
                 match flush_to_client(mut c) {
                     .Done => {
                         if c.close_after_flush {
@@ -604,8 +646,8 @@ priv fn pump_handshake(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool 
 
 priv fn client_wants_read(c: Conn) -> bool {
     match c.phase {
-        .Greeting | .Request => true,
-        .GreetingFlush | .Closing => false,
+        .Greeting | .Authenticating | .Request => true,
+        .GreetingFlush | .AuthFlush | .Closing => false,
         .Resolving | .Connecting => !c.c2s_eof && c.in_data.len() < SMALL_BUFFER_BYTES,
         .Relaying => !c.c2s_eof && c.in_data.len() == 0,
     }
@@ -716,7 +758,7 @@ priv fn settle(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool needs { 
 
 priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
     match c.phase {
-        .Greeting | .Request => {
+        .Greeting | .Authenticating | .Request => {
             if readable || hangup || error {
                 if c.in_data.len() >= SMALL_BUFFER_BYTES {
                     return false
@@ -731,7 +773,7 @@ priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable
             }
             pump_handshake(mut s, slot, gen, mut c)
         },
-        .GreetingFlush | .Closing => pump_handshake(mut s, slot, gen, mut c),
+        .GreetingFlush | .AuthFlush | .Closing => pump_handshake(mut s, slot, gen, mut c),
         .Resolving | .Connecting => {
             if readable || hangup || error {
                 if !c.c2s_eof && c.in_data.len() < SMALL_BUFFER_BYTES {

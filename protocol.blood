@@ -1,9 +1,11 @@
-/// SOCKS5 wire format (RFC 1928): greeting and CONNECT request parsing, reply encoding.
-/// Pure functions over borrowed bytes so the event loop can parse partial input without I/O.
+/// SOCKS5 wire format (RFC 1928 / RFC 1929): greeting, username/password authentication,
+/// CONNECT request parsing, and reply encoding. Pure functions over borrowed bytes so the
+/// event loop can parse partial input without I/O.
 namespace socks5
 
 pub const SOCKS_VERSION: u8 = 5
 pub const METHOD_NO_AUTH: u8 = 0
+pub const METHOD_USER_PASS: u8 = 2
 pub const METHOD_NO_ACCEPTABLE: u8 = 255
 pub const CMD_CONNECT: u8 = 1
 pub const ATYP_IPV4: u8 = 1
@@ -20,6 +22,10 @@ pub const REPLY_TTL_EXPIRED: u8 = 6
 pub const REPLY_COMMAND_NOT_SUPPORTED: u8 = 7
 pub const REPLY_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 8
 
+pub const USERPASS_VERSION: u8 = 1
+pub const USERPASS_SUCCESS: u8 = 0
+pub const USERPASS_FAILURE: u8 = 1
+
 /// A CONNECT destination decoded from a request.
 @derive(std.Eq)
 pub enum Target {
@@ -33,7 +39,15 @@ pub enum Target {
 pub enum GreetingParse {
     Incomplete
     Malformed
-    Complete { accepted: bool, consumed: u64 }
+    Complete { no_auth: bool, user_pass: bool, consumed: u64 }
+}
+
+/// Outcome of parsing an RFC 1929 username/password sub-negotiation request.
+@derive(std.Eq)
+pub enum UserPassParse {
+    Incomplete
+    Malformed
+    Complete { user: str, pass: str, consumed: u64 }
 }
 
 /// Outcome of parsing a client request from the bytes buffered so far.
@@ -64,15 +78,72 @@ pub fn parse_greeting(buf: [u8]) -> GreetingParse {
     if buf.len() < total {
         return .Incomplete
     }
-    let accepted: bool = false
+    let no_auth: bool = false
+    let user_pass: bool = false
     let i: u64 = 2
     while i < total {
         if buf[i] == METHOD_NO_AUTH {
-            accepted = true
+            no_auth = true
+        } else if buf[i] == METHOD_USER_PASS {
+            user_pass = true
         }
         i += 1
     }
-    .Complete { accepted, consumed: total }
+    .Complete { no_auth, user_pass, consumed: total }
+}
+
+/// Chooses the authentication method for a greeting. `auth_required` is true when at least
+/// one credential is configured; no-auth is then disabled and user/password is required.
+priv fn select_method(auth_required: bool, no_auth_offered: bool, user_pass_offered: bool) -> u8 {
+    if auth_required {
+        if user_pass_offered {
+            METHOD_USER_PASS
+        } else {
+            METHOD_NO_ACCEPTABLE
+        }
+    } else if no_auth_offered {
+        METHOD_NO_AUTH
+    } else {
+        METHOD_NO_ACCEPTABLE
+    }
+}
+
+/// Parses an RFC 1929 username/password request: VER=1, ULEN, UNAME, PLEN, PASSWD.
+/// `ULEN` and `PLEN` must be 1..255. Fields must be valid UTF-8 to compare with CLI credentials.
+pub fn parse_userpass(buf: [u8]) -> UserPassParse {
+    if buf.len() < 2 {
+        return .Incomplete
+    }
+    if buf[0] != USERPASS_VERSION {
+        return .Malformed
+    }
+    let ulen: u64 = buf[1].to_u64()
+    if ulen == 0 {
+        return .Malformed
+    }
+    let plen_at: u64 = 2 + ulen
+    if buf.len() < plen_at + 1 {
+        return .Incomplete
+    }
+    let plen: u64 = buf[plen_at].to_u64()
+    if plen == 0 {
+        return .Malformed
+    }
+    let total: u64 = plen_at + 1 + plen
+    if buf.len() < total {
+        return .Incomplete
+    }
+    let user: str = try {
+        std.bytes.to_str(buf[2..2 + ulen])?
+    } catch {
+        std.Malformed { .. } => return .Malformed,
+    }
+    let pass: str = try {
+        std.bytes.to_str(buf[plen_at + 1..total])?
+    } catch {
+        std.Malformed { .. } => return .Malformed,
+    }
+    .Complete { user, pass, consumed: total }
 }
 
 /// Parses a SOCKS5 CONNECT request. The returned `consumed` includes the full request;
@@ -135,13 +206,14 @@ pub fn parse_request(buf: [u8]) -> RequestParse {
     .UnsupportedAddressType
 }
 
-/// The two-byte method selection message.
-pub fn method_reply(accepted: bool) -> [u8; 2] {
-    if accepted {
-        [SOCKS_VERSION, METHOD_NO_AUTH]
-    } else {
-        [SOCKS_VERSION, METHOD_NO_ACCEPTABLE]
-    }
+/// The two-byte method selection message: VER=5, METHOD.
+pub fn method_reply(method: u8) -> [u8; 2] {
+    [SOCKS_VERSION, method]
+}
+
+/// The two-byte RFC 1929 authentication result: VER=1, STATUS (0 success, non-zero failure).
+pub fn auth_reply(success: bool) -> [u8; 2] {
+    [USERPASS_VERSION, if success { USERPASS_SUCCESS } else { USERPASS_FAILURE }]
 }
 
 /// A fixed-size reply: VER, REP, RSV, ATYP=IPv4, BND.ADDR=0.0.0.0, BND.PORT=0.

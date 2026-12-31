@@ -40,6 +40,12 @@ pub struct AllowList {
     pub has_ip_rules: bool
 }
 
+/// One RFC 1929 username/password credential. Credentials are stored in `Config.auth`.
+pub struct Credential {
+    pub user: str,
+    pub pass: str,
+}
+
 pub struct Config {
     pub action: ConfigAction
     pub listen_ip: std.sys.IpAddr
@@ -49,6 +55,7 @@ pub struct Config {
     pub connect_timeout_ns: u64
     pub idle_timeout_ns: u64
     pub allow: AllowList
+    pub auth: Vec<Credential>
 }
 
 pub fn Config.default() -> Config {
@@ -61,7 +68,58 @@ pub fn Config.default() -> Config {
         connect_timeout_ns: DEFAULT_CONNECT_TIMEOUT_SECS * NS_PER_SECOND,
         idle_timeout_ns: DEFAULT_IDLE_TIMEOUT_SECS * NS_PER_SECOND,
         allow: AllowList.empty(),
+        auth: Vec.new<Credential>(),
     }
+}
+
+/// Constant-time byte comparison over the longer of the two lengths, including length mismatch.
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    let maxlen: u64 = if al > bl { al } else { bl }
+    let diff: u64 = al ^ bl
+    let i: u64 = 0
+    while i < maxlen {
+        let ca: u8 = if i < al { a.byte(i) } else { 0u8 }
+        let cb: u8 = if i < bl { b.byte(i) } else { 0u8 }
+        diff |= (ca ^ cb).to_u64()
+        i += 1
+    }
+    diff == 0
+}
+
+/// Returns true when `user`/`pass` match any configured credential. All configured credentials
+/// are compared without early exit so timing does not reveal which account matched.
+pub fn Config.check_auth(c: Config, user: str, pass: str) -> bool {
+    let matched: bool = false
+    let i: u64 = 0
+    let n: u64 = c.auth.len()
+    while i < n {
+        let u_ok: bool = constant_time_eq(c.auth[i].user, user)
+        let p_ok: bool = constant_time_eq(c.auth[i].pass, pass)
+        if u_ok && p_ok {
+            matched = true
+        }
+        i += 1
+    }
+    matched
+}
+
+/// Parses `USER:PASS` (split at the first colon; password may contain colons).
+priv fn parse_auth_value(move raw: str) -> Credential fails { ConfigError } {
+    let colon: u64 = std.bytes.find_byte(raw, 0, raw.len(), ':')
+    if colon == raw.len() {
+        fail config_error("--auth expects USER:PASS")
+    }
+    let user: str = raw[0..colon].clone()
+    let pass: str = raw[colon + 1..].clone()
+    if user.len() == 0 || pass.len() == 0 {
+        fail config_error("--auth user and password must be non-empty")
+    }
+    if user.len() > 255 || pass.len() > 255 {
+        fail config_error("--auth user and password must be 255 bytes or fewer")
+    }
+    Credential { user, pass }
 }
 
 pub fn AllowList.empty() -> AllowList {
@@ -372,6 +430,21 @@ pub fn parse_args(args: [str]) -> Config fails { ConfigError } {
             i += 2
             continue
         }
+        if a.starts_with("--auth=") {
+            let raw_auth: str = a[7..].clone()
+            cfg.auth.push(parse_auth_value(move raw_auth)?)
+            i += 1
+            continue
+        }
+        if a == "--auth" {
+            if i + 1 >= args.len() {
+                fail config_error("--auth needs a value")
+            }
+            let raw_auth: str = args[i + 1].clone()
+            cfg.auth.push(parse_auth_value(move raw_auth)?)
+            i += 2
+            continue
+        }
         if a.starts_with("--allow=") {
             cfg.allow.add_values(a[8..])?
             i += 1
@@ -499,6 +572,8 @@ Usage: socks5 [options]
 Options:
   -l, --listen ADDR          Listen address (IPv4/IPv6, default 127.0.0.1)
   -p, --port PORT            Listen port (default 1080; 0 picks a free port)
+      --auth USER:PASS       Require RFC 1929 username/password auth; repeatable
+                             (using --auth disables no-auth)
       --max-conns N          Concurrent connection limit (default 1024)
       --handshake-timeout S  Greeting/request timeout in seconds, 0 disables (default 10)
       --connect-timeout S    DNS + upstream connect timeout in seconds, 0 disables (default 10)

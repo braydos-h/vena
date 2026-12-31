@@ -17,7 +17,7 @@
   },
   "server_versions": {
     "Vena": {
-      "binary": "/root/socks5/socks5",
+      "binary": "socks5 (Blood 0.0.28, --opt s --lto full, auth-enabled build)",
       "source": "github.com/braydos-h/vena main",
       "note": "Blood 0.0.28, --opt s --lto full"
     },
@@ -53,54 +53,54 @@
   "proxies": {
     "Vena": {
       "name": "Vena",
-      "binary_size_bytes": 440736,
+      "binary_size_bytes": 444832,
       "idle": {
-        "rss_kb": 2280,
+        "rss_kb": 2284,
         "fds": 6
       },
       "throughput": {
         "upload-fixed": {
           "runs": [
-            12.285,
-            13.666,
-            13.556,
-            13.057,
-            13.338
+            11.409,
+            14.578,
+            13.327,
+            13.796,
+            13.637
           ],
-          "mean_gbps": 13.18,
-          "min_gbps": 12.285,
-          "max_gbps": 13.666
+          "mean_gbps": 13.349,
+          "min_gbps": 11.409,
+          "max_gbps": 14.578
         },
         "download": {
           "runs": [
-            12.321,
-            13.84,
-            11.925,
-            12.151,
-            12.48
+            12.891,
+            13.448,
+            14.205,
+            13.368,
+            14.393
           ],
-          "mean_gbps": 12.543,
-          "min_gbps": 11.925,
-          "max_gbps": 13.84
+          "mean_gbps": 13.661,
+          "min_gbps": 12.891,
+          "max_gbps": 14.393
         }
       },
       "latency": {
         "socks_connect": {
-          "mean_us": 243.71,
-          "median_us": 238.48,
-          "p95_us": 284.18,
-          "p99_us": 316.74,
-          "min_us": 137.39,
-          "direct_tcp_mean_us": 57.9,
-          "proxy_added_mean_us": 185.81,
+          "mean_us": 243.83,
+          "median_us": 237.61,
+          "p95_us": 289.36,
+          "p99_us": 350.63,
+          "min_us": 146.41,
+          "direct_tcp_mean_us": 49.77,
+          "proxy_added_mean_us": 194.06,
           "iterations": 200
         },
         "tunnel_echo_rtt": {
-          "mean_us": 46.74,
-          "median_us": 44.14,
-          "p95_us": 59.81,
-          "p99_us": 99.29,
-          "min_us": 38.73,
+          "mean_us": 46.09,
+          "median_us": 44.78,
+          "p95_us": 60.51,
+          "p99_us": 84.89,
+          "min_us": 37.82,
           "payload_bytes": 64,
           "iterations": 400
         }
@@ -109,16 +109,16 @@
         "requested": 1000,
         "established": 1000,
         "failed": 0,
-        "elapsed_ms": 179.2,
-        "conns_per_second": 5579.2,
-        "peak_rss_kb": 3644,
-        "peak_hwm_kb": 3644,
-        "idle_rss_kb": 2216,
-        "memory_per_conn_kib": 1.43,
+        "elapsed_ms": 173.3,
+        "conns_per_second": 5769.7,
+        "peak_rss_kb": 4152,
+        "peak_hwm_kb": 4152,
+        "idle_rss_kb": 2224,
+        "memory_per_conn_kib": 1.93,
         "fds_idle": 6,
         "fds_peak": 2006,
         "fds_after_close": 6,
-        "rss_after_close_kb": 3716,
+        "rss_after_close_kb": 4220,
         "cleanup_leak": false
       }
     },
