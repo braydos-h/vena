@@ -27,14 +27,14 @@ concurrent-tunnel capacity test. Raw data: `bench/server_benchmarks.json`.
 
 | Project | Language / License | Throughput (up / down) | CONNECT latency | RSS / tunnel | Binary | Core (CONNECT, IPv4/6, DNS) | UDP | Auth | Dest. ACL |
 |---|---|---|---:|---:|---:|:---:|:---:|:---:|:---:|
-| **Vena (this repo)** | Blood / MIT | 15.91 / 16.07 Gbps | **252.9 µs** (median 246.2) | **1.94 KiB** | 449 KB | ✅ | ❌ | ✅ | ✅ |
-| [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 7.68 / 9.15 Gbps | 290.2 µs | 17.28 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
-| [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | 14.68 / 14.99 Gbps | 301.9 µs | 4.31 KiB | 191 KB | ✅ | ✅ | ✅ | ❌ |
-| [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | 12.51 / 11.39 Gbps | 337.1 µs | 19.56 KiB | 384 KB | ✅ | ✅ | ✅ | ✅ |
-| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | 16.57 / 17.20 Gbps | 323.0 µs | 23.96 KiB | 2.46 MB | ✅ | ❌ | ✅ | ✅ (API) |
-| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | **16.43 / 17.22 Gbps** | 325.7 µs | 26.17 KiB | 3.39 MB | ✅ | ✅ | ✅ | ✅ (API) |
-| [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | 6.76 / 8.20 Gbps | 281.8 µs | 21.00 KiB | 3.23 MB | ✅ | ✅ | ✅ | ✅ (API) |
-| [GOST](https://github.com/go-gost/gost) | Go / MIT | 8.17 / 8.98 Gbps | 509.5 µs | 49.06 KiB | 49.9 MB | ✅ | ✅ | ✅ | ✅ |
+| **Vena (this repo)** | Blood / MIT | 16.00 / 16.21 Gbps | **265.6 µs** (median 258.3) | **1.94 KiB** | 449 KB | ✅ | ❌ | ✅ | ✅ |
+| [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 7.74 / 9.03 Gbps | 265.8 µs | 17.28 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
+| [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | 14.87 / 14.45 Gbps | 311.6 µs | 4.30 KiB | 191 KB | ✅ | ✅ | ✅ | ❌ |
+| [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | 13.06 / 12.46 Gbps | 303.9 µs | 19.56 KiB | 384 KB | ✅ | ✅ | ✅ | ✅ |
+| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | 16.35 / 16.57 Gbps | 330.0 µs | 25.71 KiB | 2.46 MB | ✅ | ❌ | ✅ | ✅ (API) |
+| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | **16.87 / 17.03 Gbps** | 325.4 µs | 26.50 KiB | 3.39 MB | ✅ | ✅ | ✅ | ✅ (API) |
+| [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | 7.23 / 7.95 Gbps | 284.2 µs | 20.92 KiB | 3.23 MB | ✅ | ✅ | ✅ | ✅ (API) |
+| [GOST](https://github.com/go-gost/gost) | Go / MIT | 8.63 / 8.91 Gbps | 517.6 µs | 46.74 KiB | 49.9 MB | ✅ | ✅ | ✅ | ✅ |
 
 ✅ supported · ❌ not supported · Auth = RFC 1929 username/password auth · Dest. ACL = destination allow/deny policy (API = programmatic hook).
 
@@ -42,7 +42,7 @@ All rows: 256 MiB × 5 runs, same harness with full-payload verification, auth d
 1,000-tunnel capacity test (`bench/server_benchmarks.json`). Upload uses fixed-length sink
 acknowledgements. Go/Rust rows use minimal wrappers/upstream examples; binary sizes include
 them. Vena's separate 7-run before/after run is in `bench/results-before.json`,
-`bench/results-after.json`, and `bench/results.json` (up to 17.0 Gbps on that run). Single-core
+`bench/results-after.json`, and `bench/results.json` (16.44 / 16.45 Gbps mean on that run). Single-core
 results vary by roughly 5–10% run to run on this virtualized host; compare rows within the same
 harness run.
 
@@ -450,28 +450,27 @@ python3 bench/run_bench.py --proxy socks5 --label optimized \
 
 ### Optimized build results (7-run before/after harness)
 
-| Metric | Baseline (commit `71a9097`) | Optimized (splice hybrid) | Change |
+| Metric | Baseline (commit `71a9097`) | Optimized (splice hybrid, `e303a2a`) | Change |
 |---|---:|---:|---:|
 | Binary size | 444,832 B (434.4 KiB) | 448,928 B (438.4 KiB) | +4,096 B |
-| Idle RSS / open file descriptors | 2,208 KiB / 6 | 2,224 KiB / 8 | +16 KiB / +2 pipe fds |
-| Upload throughput, 256 MiB × 7 | 12.121 Gbps mean (12.144 median) | **16.538 Gbps mean (16.928 median)** | **+36.4%** |
-| Download throughput, 256 MiB × 7 | 11.841 Gbps mean (11.846 median) | **17.031 Gbps mean (17.086 median)** | **+43.8%** |
-| Proxy CPU during transfer | 66.35% / 65.92% of one core | **29.31% / 27.67% of one core** | ~2.3× lower |
-| Proxy CPU per GiB | 472.8 / 479.5 ms/GiB | **152.8 / 139.6 ms/GiB** | -67.7% / -70.9% |
-| Estimated proxy cycles/byte | 1.501 / 1.522 | **0.485 / 0.443** | ~3.1–3.4× lower |
-| Direct TCP baseline (no proxy) | 37.236 / 32.215 Gbps | 33.236 / 31.482 Gbps | same binary/harness; host variance |
-| Parallel 4 × 64 MiB upload / download | 9.370 / 9.800 Gbps | **13.367 / 14.195 Gbps** | **+42.7% / +44.9%** |
+| Idle RSS / open file descriptors | 2,208 KiB / 6 | 2,228 KiB / 8 | +20 KiB / +2 pipe fds |
+| Upload throughput, 256 MiB × 7 | 12.121 Gbps mean (12.144 median) | **16.439 Gbps mean (16.402 median)** | **+35.6%** |
+| Download throughput, 256 MiB × 7 | 11.841 Gbps mean (11.846 median) | **16.452 Gbps mean (16.599 median)** | **+38.9%** |
+| Proxy CPU during transfer | 66.35% / 65.92% of one core | **28.13% / 27.81% of one core** | ~2.4× lower |
+| Proxy CPU per GiB | 472.8 / 479.5 ms/GiB | **147.1 / 145.3 ms/GiB** | -68.9% / -69.7% |
+| Estimated proxy cycles/byte | 1.501 / 1.522 | **0.467 / 0.461** | ~3.2–3.3× lower |
+| Direct TCP baseline (no proxy) | 37.236 / 32.215 Gbps | 33.176 / 30.969 Gbps | same binary/harness; host variance |
+| Parallel 4 × 64 MiB upload / download | 9.370 / 9.800 Gbps | **13.578 / 13.913 Gbps** | **+44.9% / +42.0%** |
 | Peak RSS during 256 MiB transfer | 2,352 KiB | 2,744 KiB | bounded 8 MiB pool |
-| SOCKS5 CONNECT latency, 1,000 sequential | 242.8 µs mean, 237.6 median, 292.2 p95, 344.5 p99 | 251.5 µs mean, 241.5 median, 304.0 p95, 364.7 p99 | unchanged within host noise |
-| Direct TCP connect baseline | 59.7 µs mean | 58.4 µs mean | hardware baseline |
-| Tunnel echo RTT, 64 B, 2,000 samples | 49.46 µs mean, 48.65 median, 76.62 p99 | 48.95 µs mean, 48.33 median, 70.43 p99 | unchanged |
-| 1,000 concurrent established tunnels | 174.8 ms (5,736/s), 0 failed | 187.6 ms (5,331/s), 0 failed | similar, within noise |
-| Memory per idle tunnel over idle | 1.94 KiB | **1.94 KiB** | unchanged |
+| SOCKS5 CONNECT latency, 1,000 sequential | 242.8 µs mean, 237.6 median, 292.2 p95, 344.5 p99 | 254.8 µs mean, 246.4 median, 313.5 p95, 343.3 p99 | unchanged within host noise |
+| Direct TCP connect baseline | 59.7 µs mean | 62.1 µs mean | hardware baseline |
+| Tunnel echo RTT, 64 B, 2,000 samples | 49.46 µs mean, 48.65 median, 76.62 p99 | 48.99 µs mean, 48.57 median, 68.19 p99 | unchanged |
+| 1,000 concurrent established tunnels | 174.8 ms (5,736/s), 0 failed | 180.0 ms (5,561/s), 0 failed | similar, within noise |
+| Memory per idle tunnel over idle | 1.94 KiB | **1.95 KiB** | unchanged |
 | Peak RSS at 1,000 tunnels | 4,168 KiB | 4,168 KiB | unchanged |
 | File descriptors at 1,000 tunnels / after close | 2,006 / 6 | 2,008 / 8 | +2 pipe fds; no leak |
-| 5 s mixed soak, 4 workers | 32,517 ops, 0 errors, no fd leak | 32,126 ops, 0 errors, no fd leak | stable |
+| 5 s mixed soak, 4 workers | 32,517 ops, 0 errors, no fd leak | 31,287 ops, 0 errors, no fd leak | stable |
 | Transfer integrity | all verified | all verified | 100% of runs |
-
 Methodology notes:
 
 - The native Blood load generator (`bench/loadgen/`) runs outside Python and verifies every
@@ -513,13 +512,13 @@ half-close can be compared fairly. Raw data: `bench/comparison.json`.
 | Build | Blood 0.0.28 `--opt s --lto full` | `cc -O2 -pthread -std=c99 ...` + `strip` |
 | Binary size (dynamic) | 448,928 B (438 KiB) | **23,040 B (22.5 KiB)** |
 | Idle RSS / fds | 2,228 KiB / 8 | **2,032 KiB / 4** |
-| Upload, 256 MiB × 5 (fixed ack) | **16.04 Gbps mean** (13.56–16.78) | 8.08 Gbps mean (6.76–8.78) |
-| Download, 256 MiB × 5 | **16.85 Gbps mean** (16.66–17.05) | 9.18 Gbps mean (8.67–9.53) |
-| CONNECT latency, 300 attempts | **249.6 µs mean**, 242.3 median, 301.0 p95 | 263.3 µs mean, 260.5 median, 336.0 p95 |
-| Echo RTT, 64 B, 600 samples | 51.2 µs mean, 48.3 median, 74.9 p95 | **43.0 µs mean**, 41.0 median, 52.6 p95 |
-| 1,000 concurrent tunnels | **173.5 ms** (5,765/s), peak RSS **4,164 KiB** | 206.4 ms (4,846/s), peak RSS 19,232 KiB |
+| Upload, 256 MiB × 5 (fixed ack) | **16.65 Gbps mean** (15.89–16.99) | 7.37 Gbps mean (6.32–9.02) |
+| Download, 256 MiB × 5 | **17.08 Gbps mean** (16.69–17.40) | 9.39 Gbps mean (9.04–9.91) |
+| CONNECT latency, 300 attempts | **246.8 µs mean**, 239.6 median, 282.8 p95 | 266.2 µs mean, 263.5 median, 328.8 p95 |
+| Echo RTT, 64 B, 600 samples | 49.3 µs mean, 48.0 median, 63.4 p95 | **43.6 µs mean**, 41.7 median, 55.9 p95 |
+| 1,000 concurrent tunnels | **173.3 ms** (5,769/s), peak RSS **4,168 KiB** | 209.8 ms (4,766/s), peak RSS 19,224 KiB |
 | Memory per idle tunnel over idle | **1.94 KiB** | 17.28 KiB |
-| RSS after closing 1,000 tunnels | **4,228 KiB** | 15,232 KiB |
+| RSS after closing 1,000 tunnels | **4,232 KiB** | 15,224 KiB |
 | Destination allowlist / half-close / configurable timeouts | **Yes / Yes / Yes** | No / No / relay `-t` only |
 | User/password authentication | **Yes (RFC 1929, multiple accounts)** | **Yes** (plus auth-once) |
 | UDP / BIND | No | No |
@@ -744,22 +743,22 @@ tests with clean `blood check` and `blood lint`.
 **Measured highlights** (1 logical vCPU, Linux x86-64 loopback; full tables in
 [Performance](#performance), raw `bench/results-after.json`, and `PERFORMANCE.md`):
 
-- **16.54 Gbps mean upload and 17.03 Gbps mean download** on 256 MiB × 7 transfers
-  (+36.4% / +43.8% vs the unchanged baseline of 12.12 / 11.84 Gbps); proxy CPU ~153 / ~140
-  CPU-ms per GiB (down from ~473 / ~479), estimated 0.49 / 0.44 cycles/byte; 2,744 KiB peak
+- **16.44 Gbps mean upload and 16.45 Gbps mean download** on 256 MiB × 7 transfers
+  (+35.6% / +38.9% vs the unchanged baseline of 12.12 / 11.84 Gbps); proxy CPU ~147 / ~145
+  CPU-ms per GiB (down from ~473 / ~479), estimated 0.47 / 0.46 cycles/byte; 2,744 KiB peak
   RSS during transfer with a bounded 8 MiB relay-buffer pool.
-- Direct TCP no-proxy baseline 33.2 / 31.5 Gbps on the same one-vCPU host with the same
+- Direct TCP no-proxy baseline 33.2 / 31.0 Gbps on the same one-vCPU host with the same
   loadgen and verification.
-- 251.5 µs mean / 241.5 µs median SOCKS5 `CONNECT` latency and 49.0 µs mean 64-byte tunnel
+- 254.8 µs mean / 246.4 µs median SOCKS5 `CONNECT` latency and 49.0 µs mean 64-byte tunnel
   echo RTT; latency is unchanged within host/run noise (wakeup-bound on one vCPU).
-- 1,000 concurrent tunnels with 0 failures, 1.94 KiB RSS per idle tunnel, and descriptors
+- 1,000 concurrent tunnels with 0 failures, 1.95 KiB RSS per idle tunnel, and descriptors
   returning to the new 8-fd idle baseline (6 base + 2 shared splice-pipe fds) after close.
-- 5-second mixed soak: 32,126 operations, 0 errors, no fd leak.
+- 5-second mixed soak: 31,287 operations, 0 errors, no fd leak.
 - Release binary: 448,928 bytes (`--opt s --lto full`), +0.9% vs baseline.
 
 **Competitive position.** Across the tested servers under the same verified harness, Vena had
 the lowest CONNECT latency and per-idle-tunnel memory, and throughput within ~5–10% of the
-leading Go implementations (~17.2 Gbps download) while using a much smaller binary and
+leading Go implementations (~17.0–17.4 Gbps download) while using a much smaller binary and
 ~12–13× less per-tunnel memory; microsocks has a smaller binary, slightly lower idle RSS, and
 lower echo RTT. Compared with HevSocks5Server, 3proxy, go-socks5, fast-socks5, and GOST, Vena
 is deliberately narrower: single-purpose CONNECT-only TCP proxying rather than a multi-protocol

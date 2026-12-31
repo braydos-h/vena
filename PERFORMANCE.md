@@ -16,7 +16,7 @@ repository; raw data is in `bench/results-before.json`, `bench/results-after.jso
 | libc / compiler | glibc 2.43, Clang 21.1.8, Blood 0.0.28 (`#de7e0ab5`, store vintage `#b6a0044a`) |
 | Python | 3.14.4 (harness only; not in the data path) |
 | Baseline binary | `socks5`, 444,832 B, built from commit `71a909787bceb7f604b3475b159ab86175a6f830` with `blood build --opt s --lto full` |
-| Optimized binary | `socks5`, 448,928 B, `blood build --opt s --lto full`, SHA-256 `1eafaeecf98a11a49f01d7ba5b5843275b6e6f21a66f43741d28938f414c0674`, source SHA-256 `ac689cb8887280f57cc9104c8e6202b8cd529a5143c8a504e4834e8e88b218c5` |
+| Optimized binary | `socks5`, 448,928 B, built from merged commit `e303a2a` with `blood build --opt s --lto full`, SHA-256 `1eafaeecf98a11a49f01d7ba5b5843275b6e6f21a66f43741d28938f414c0674`, source SHA-256 `ac689cb8887280f57cc9104c8e6202b8cd529a5143c8a504e4834e8e88b218c5` |
 | Load generator | `bench/loadgen/loadgen`, `blood build --opt 3 --lto full` |
 
 The host has **one** logical CPU, so the proxy, load generator client, and target service
@@ -73,36 +73,36 @@ implementation changed.
 
 | Metric | Baseline | Optimized | Change |
 |---|---:|---:|---:|
-| Upload throughput, mean (median) | 12.121 (12.144) Gbps | **16.538 (16.928) Gbps** | **+36.4%** |
-| Upload range (7 runs) | 10.629–13.314 Gbps | 14.159–17.009 Gbps | CV 7.89% → 6.35% |
-| Download throughput, mean (median) | 11.841 (11.846) Gbps | **17.031 (17.086) Gbps** | **+43.8%** |
-| Download range (7 runs) | 10.795–12.984 Gbps | 16.778–17.274 Gbps | CV 5.58% → 1.08% |
-| Aggregate upload / download | 12.055 / 11.810 Gbps | **16.473 / 17.030 Gbps** | +36.7% / +44.2% |
-| Proxy CPU, upload | 66.35% of one core | **29.31%** | 472.8 → **152.8 CPU-ms/GiB** (-67.7%) |
-| Proxy CPU, download | 65.92% of one core | **27.67%** | 479.5 → **139.6 CPU-ms/GiB** (-70.9%) |
-| Proxy estimated cycles/byte, upload / download | 1.501 / 1.522 | **0.485 / 0.443** | ~3.1–3.4× lower |
-| Direct TCP baseline, upload | 37.236 Gbps (CV 9.4%) | 33.236 Gbps (CV 8.4%) | unchanged binary/harness; host variance |
-| Direct TCP baseline, download | 32.215 Gbps (CV 6.7%) | 31.482 Gbps (CV 2.0%) | unchanged |
-| Parallel 4×64 MiB upload (shared window) | 9.370 Gbps | **13.367 Gbps** | **+42.7%** |
-| Parallel 4×64 MiB download (shared window) | 9.800 Gbps | **14.195 Gbps** | **+44.9%** |
-| Parallel proxy CPU-ms/GiB, upload / download | 522.5 / 511.3 | **256.0 / 238.7** | ~2× lower |
-| CONNECT latency, mean / median / p95 / p99 | 242.8 / 237.6 / 292.2 / 344.5 µs | 251.5 / 241.5 / 304.0 / 364.7 µs | unchanged within host noise |
-| Tunnel echo RTT 64 B, mean / median / p95 / p99 | 49.46 / 48.65 / 58.74 / 76.62 µs | 48.95 / 48.33 / 60.35 / 70.43 µs | unchanged |
-| 1,000 concurrent tunnels, mean elapsed | 174.8 ms (5,736/s) | 187.6 ms (5,331/s) | 0 failed in all runs |
-| RSS per idle tunnel over idle | 1.94 KiB | **1.94 KiB** | unchanged |
-| Idle RSS / idle fds | 2,208 KiB / 6 | 2,224 KiB / 8 | +16 KiB, +2 pipe fds |
+| Upload throughput, mean (median) | 12.121 (12.144) Gbps | **16.439 (16.402) Gbps** | **+35.6%** |
+| Upload range (7 runs) | 10.629–13.314 Gbps | 15.841–16.837 Gbps | CV 7.89% → 2.08% |
+| Download throughput, mean (median) | 11.841 (11.846) Gbps | **16.452 (16.599) Gbps** | **+38.9%** |
+| Download range (7 runs) | 10.795–12.984 Gbps | 16.034–16.782 Gbps | CV 5.58% → 1.77% |
+| Aggregate upload / download | 12.055 / 11.810 Gbps | **16.433 / 16.447 Gbps** | +36.3% / +39.3% |
+| Proxy CPU, upload | 66.35% of one core | **28.13%** | 472.8 → **147.1 CPU-ms/GiB** (-68.9%) |
+| Proxy CPU, download | 65.92% of one core | **27.81%** | 479.5 → **145.3 CPU-ms/GiB** (-69.7%) |
+| Proxy estimated cycles/byte, upload / download | 1.501 / 1.522 | **0.467 / 0.461** | ~3.2–3.3× lower |
+| Direct TCP baseline, upload | 37.236 Gbps (CV 9.4%) | 33.176 Gbps (CV 11.3%) | unchanged binary/harness; host variance |
+| Direct TCP baseline, download | 32.215 Gbps (CV 6.7%) | 30.969 Gbps (CV 7.6%) | unchanged |
+| Parallel 4×64 MiB upload (shared window) | 9.370 Gbps | **13.578 Gbps** | **+44.9%** |
+| Parallel 4×64 MiB download (shared window) | 9.800 Gbps | **13.913 Gbps** | **+42.0%** |
+| Parallel proxy CPU-ms/GiB, upload / download | 522.5 / 511.3 | **254.9 / 246.6** | ~2× lower |
+| CONNECT latency, mean / median / p95 / p99 | 242.8 / 237.6 / 292.2 / 344.5 µs | 254.8 / 246.4 / 313.5 / 343.3 µs | unchanged within host noise |
+| Tunnel echo RTT 64 B, mean / median / p95 / p99 | 49.46 / 48.65 / 58.74 / 76.62 µs | 48.99 / 48.57 / 60.79 / 68.19 µs | unchanged |
+| 1,000 concurrent tunnels, mean elapsed | 174.8 ms (5,736/s) | 180.0 ms (5,561/s) | 0 failed in all runs |
+| RSS per idle tunnel over idle | 1.94 KiB | **1.95 KiB** | unchanged |
+| Idle RSS / idle fds | 2,208 KiB / 6 | 2,228 KiB / 8 | +20 KiB, +2 pipe fds |
 | Peak RSS during 256 MiB transfer | 2,352 KiB | 2,744 KiB | bounded pool; +0.4 MiB |
 | Peak RSS at 1,000 tunnels | 4,168 KiB | 4,168 KiB | unchanged |
 | fds after closing 1,000 tunnels | 6 (no leak) | 8 (no leak) | returns to new idle baseline |
 | Binary size | 444,832 B | 448,928 B | +4,096 B (+0.9%) |
-| 5 s mixed soak | 32,517 ops, 0 errors, no fd leak | 32,126 ops, 0 errors, no fd leak | RSS 2,228 → 2,312 KiB |
+| 5 s mixed soak | 32,517 ops, 0 errors, no fd leak | 31,287 ops, 0 errors, no fd leak | RSS 2,228 → 2,312 KiB |
 | Integrity | 100% verified | 100% verified | all transfers |
-
 Latency did not materially improve: CONNECT handshake latency is dominated by process
-wakeups/context switches on the single vCPU, not by the relay path (one 1.3 ms outlier
-inflated the optimized mean; the median moved only ~4 µs). The optimized build preserves
-small-flow latency/echo behaviour by keeping short tunnels on the buffered path (see hybrid
-promotion below). Differences are within the run-to-run noise visible in the raw JSON.
+wakeups/context switches on the single vCPU, not by the relay path (one ~1 ms outlier
+inflated the optimized mean; the median p99 values are within noise). The optimized build
+preserves small-flow latency/echo behaviour by keeping short tunnels on the buffered path
+(see hybrid promotion below). Differences are within the run-to-run noise visible in the raw
+JSON.
 
 ### Direct TCP baseline and parallel-window interpretation
 
@@ -110,7 +110,7 @@ The direct no-proxy baseline (~31–37 Gbps single stream) is the hardware/OS ce
 this load generator and verification on one shared vCPU. Four parallel direct streams peak
 around 18–21 Gbps aggregate because all four loadgen clients, four targets, and the kernel
 stack contend for the same core. Vena's optimized proxy consumes only ~29% of one core for
-~16.5–17 Gbps single-stream relay; the remaining CPU is the loadgen client/target and
+~16.4–16.5 Gbps single-stream relay; the remaining CPU is the loadgen client/target and
 kernel copies. On a multicore host where client/target live on other cores, proxy-only CPU
 capacity would be substantially higher, but that configuration is not testable here.
 
@@ -196,7 +196,7 @@ measurements:
   This restored echo RTT (~49 µs) and kept capacity in the same range as baseline while
   bulk transfers get the zero-copy path after a negligible 1 MiB prologue.
 - **Observed effect:** final 256 MiB upload/download proxy CPU fell from ~473/479 to
-  ~153/140 CPU-ms/GiB (~3× lower), throughput rose ~36–44%, and the final 16 MiB trace
+  ~147/145 CPU-ms/GiB (~3× lower), throughput rose ~36–39%, and the final 16 MiB trace
   used 161 `splice`, 69 `epoll_wait`, and only 2 `recvfrom`/`sendto` calls (handshake)
   instead of ~400 recv/send pairs and ~400 event-loop iterations at 64 KiB per chunk.
   During development, allocating a fresh fallback buffer on every splice `EAGAIN` raised
@@ -260,7 +260,7 @@ theoretical cleanliness.
 2. **Splice receiver-side page-frag cost.** With splice, the receiving loadgen process
    spends more kernel CPU copying from fragmented socket pages than from the buffered
    path's coalesced chunks; this is a Linux kernel/TCP loopback effect. Proxy CPU itself
-   dropped ~3×, and total single-core throughput still improved ~36–44%.
+   dropped ~3×, and total single-core throughput still improved ~36–39%.
 3. **Latency wakeups.** Sequential CONNECT and echo latency are dominated by process
    wakeups/context switches on one vCPU; the proxy's parsing/dial path is not the limiting
    cost. No CONNECT latency improvement is claimed; measurements are preserved within
