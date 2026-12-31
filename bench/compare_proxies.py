@@ -93,21 +93,13 @@ def transfer(cls, binary, mode, total, cpu_hz):
         else:
             target, tport = rb.start_loadgen(rb.LOADGEN, ["source", "127.0.0.1", "0", str(total)])
         try:
-            if cls is BloodProxy:
-                cpu0 = rb.read_sched_runtime_ns(px.proc.pid) / 1e9
-            else:
-                u0, sv0 = rb.read_cpu_times(px.proc.pid)
-                cpu0 = u0 + sv0
+            cpu0 = rb.read_cpu_snapshot(px.proc.pid)
             out, err, code, ru = rb.run_capture(
                 [rb.LOADGEN, "client", "127.0.0.1", str(px.port), "127.0.0.1", str(tport),
                  lg_mode, str(total)],
                 timeout=180,
             )
-            if cls is BloodProxy:
-                cpu1 = rb.read_sched_runtime_ns(px.proc.pid) / 1e9
-            else:
-                u1, sv1 = rb.read_cpu_times(px.proc.pid)
-                cpu1 = u1 + sv1
+            cpu1 = rb.read_cpu_snapshot(px.proc.pid)
             target_ru = rb.finish_proc(target, grace=1.0)
             if code != 0:
                 raise RuntimeError(f"{mode} failed: rc={code} {out!r} {err!r}")
@@ -115,7 +107,7 @@ def transfer(cls, binary, mode, total, cpu_hz):
             if info["bytes"] != total or not info["verified"]:
                 raise RuntimeError(f"integrity failure: {info}")
             transfer_ns = info["transfer_ns"]
-            proxy_cpu = max(0.0, cpu1 - cpu0)
+            proxy_cpu, _, _ = rb.proxy_cpu_from_snapshots(cpu0, cpu1)
             return {
                 "mode": mode,
                 "bytes": total,
@@ -161,6 +153,10 @@ def measure_proxy(name, cls, binary_path, echo_port, args, cpu_hz):
             "integrity_verified": all(r["integrity_verified"] for r in runs),
         }
     result["throughput"] = throughput
+    result["cpu_ms_per_gib"] = {
+        mode: round(statistics.mean(r["proxy_cpu_ms_per_gib"] for r in throughput[mode]["runs"]), 2)
+        for mode in ("upload", "download")
+    }
 
     with cls(binary_path) as px:
         result["latency"] = rb.measure_latency(px.port, echo_port, args.latency_iters)

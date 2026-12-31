@@ -113,6 +113,20 @@ def read_sched_runtime_ns(pid):
     return total
 
 
+def read_cpu_snapshot(pid):
+    u, sv = read_cpu_times(pid)
+    return {"user": u, "sys": sv, "ticks": u + sv, "sched": read_sched_runtime_ns(pid) / 1e9}
+
+
+def proxy_cpu_from_snapshots(before, after):
+    """Prefer nanosecond schedstat when it captured the work; fall back to process CPU ticks
+    (important for thread-per-connection proxies whose worker threads exit mid-measurement)."""
+    ticks = max(0.0, after["ticks"] - before["ticks"])
+    sched = max(0.0, after["sched"] - before["sched"])
+    cpu = sched if sched >= ticks * 0.75 else ticks
+    return cpu, ticks, sched
+
+
 def fd_count(pid):
     try:
         return len(os.listdir(f"/proc/{pid}/fd"))
@@ -560,8 +574,7 @@ def measure_transfer(proxy_bin, loadgen_bin, mode, total_bytes, cpu_hz):
         else:
             target, tport = start_loadgen(loadgen_bin, ["source", "127.0.0.1", "0", str(total_bytes)])
         try:
-            u0, s0 = read_cpu_times(px.proc.pid)
-            rt0 = read_sched_runtime_ns(px.proc.pid)
+            cpu0 = read_cpu_snapshot(px.proc.pid)
             ctxt0_v = read_status_int(px.proc.pid, "voluntary_ctxt_switches")
             ctxt0_nv = read_status_int(px.proc.pid, "nonvoluntary_ctxt_switches")
             out, err, code, ru = run_capture(
@@ -569,8 +582,7 @@ def measure_transfer(proxy_bin, loadgen_bin, mode, total_bytes, cpu_hz):
                  lg_mode, str(total_bytes)],
                 timeout=180,
             )
-            u1, s1 = read_cpu_times(px.proc.pid)
-            rt1 = read_sched_runtime_ns(px.proc.pid)
+            cpu1 = read_cpu_snapshot(px.proc.pid)
             ctxt1_v = read_status_int(px.proc.pid, "voluntary_ctxt_switches")
             ctxt1_nv = read_status_int(px.proc.pid, "nonvoluntary_ctxt_switches")
             target_ru = finish_proc(target, grace=1.0)
@@ -584,11 +596,9 @@ def measure_transfer(proxy_bin, loadgen_bin, mode, total_bytes, cpu_hz):
             transfer_ns = info["transfer_ns"]
             if transfer_ns <= 0:
                 raise RuntimeError("non-positive transfer time")
-            proxy_u = max(0.0, u1 - u0)
-            proxy_s = max(0.0, s1 - s0)
-            proxy_cpu_ticks = proxy_u + proxy_s
-            proxy_cpu_sched = max(0.0, (rt1 - rt0) / 1e9) if rt1 >= rt0 else 0.0
-            proxy_cpu = proxy_cpu_sched if proxy_cpu_sched > 0.0 else proxy_cpu_ticks
+            proxy_cpu, proxy_cpu_ticks, proxy_cpu_sched = proxy_cpu_from_snapshots(cpu0, cpu1)
+            proxy_u = max(0.0, cpu1["user"] - cpu0["user"])
+            proxy_s = max(0.0, cpu1["sys"] - cpu0["sys"])
             gbps = total_bytes * 8.0 / transfer_ns
             cpu_pct = proxy_cpu / (transfer_ns / 1e9) * 100.0
             cpu_ms_per_gib = proxy_cpu * 1000.0 / (total_bytes / (1024 ** 3))
@@ -754,8 +764,7 @@ def measure_parallel(proxy_bin, loadgen_bin, mode, streams, bytes_per_stream, cp
                 raise RuntimeError(f"parallel client {i} failed before barrier: {line!r} {err!r}")
 
         if not direct:
-            u0, s0 = read_cpu_times(px.proc.pid)
-            rt0 = read_sched_runtime_ns(px.proc.pid)
+            cpu0 = read_cpu_snapshot(px.proc.pid)
             ctxt0_v = read_status_int(px.proc.pid, "voluntary_ctxt_switches")
         lead_ns = 250_000_000
         deadline = time.monotonic_ns() + lead_ns
@@ -787,12 +796,9 @@ def measure_parallel(proxy_bin, loadgen_bin, mode, streams, bytes_per_stream, cp
                 time.sleep(0.001)
 
         if not direct:
-            u1, s1 = read_cpu_times(px.proc.pid)
-            rt1 = read_sched_runtime_ns(px.proc.pid)
+            cpu1 = read_cpu_snapshot(px.proc.pid)
             ctxt1_v = read_status_int(px.proc.pid, "voluntary_ctxt_switches")
-            proxy_cpu_ticks = max(0.0, (u1 - u0) + (s1 - s0))
-            proxy_cpu_sched = max(0.0, (rt1 - rt0) / 1e9) if rt1 >= rt0 else 0.0
-            proxy_cpu = proxy_cpu_sched if proxy_cpu_sched > 0.0 else proxy_cpu_ticks
+            proxy_cpu, proxy_cpu_ticks, proxy_cpu_sched = proxy_cpu_from_snapshots(cpu0, cpu1)
 
         results = []
         for i, c in enumerate(clients):

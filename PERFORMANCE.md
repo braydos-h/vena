@@ -48,7 +48,9 @@ builds are compared under identical, trustworthy conditions:
   independently timed transfers. Direct and proxied parallel upload/download are both
   measured (default 4 streams, 256 MiB total, 5 repetitions).
 - **CPU, memory, and system metrics:** proxy CPU is summed per-thread nanosecond runtime
-  from `/proc/<pid>/task/*/schedstat` (with `/proc/<pid>/stat` ticks also recorded),
+  from `/proc/<pid>/task/*/schedstat` with a `/proc/<pid>/stat` tick fallback for proxies whose
+  short-lived worker threads exit mid-measurement (the same method is used for every proxy in
+  `bench/server_benchmarks.json`, including the download CPU-cost column in `README.md`),
   reported as CPU ms, % of one core, ms/GiB, ns/byte, and estimated cycles/byte using the
   reported CPU MHz. RSS/HWM, voluntary/nonvoluntary context switches, file descriptors,
   and client/target CPU via `wait4` rusage are recorded.

@@ -25,30 +25,32 @@ Measured with the same harness on 1 logical vCPU, Linux x86-64 loopback: 256 MiB
 with deterministic full-payload verification, no-auth benchmark configuration, 1,000
 concurrent-tunnel capacity test. Raw data: `bench/server_benchmarks.json`.
 
-| Project | Language / License | Throughput (up / down) | CONNECT latency | RSS / tunnel | Binary | Core (CONNECT, IPv4/6, DNS) | UDP | Auth | Dest. ACL |
-|---|---|---|---:|---:|---:|:---:|:---:|:---:|:---:|
-| **Vena (this repo)** | Blood / MIT | 16.00 / 16.21 Gbps | **265.6 µs** (median 258.3) | **1.94 KiB** | 449 KB | ✅ | ❌ | ✅ | ✅ |
-| [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 7.74 / 9.03 Gbps | 265.8 µs | 17.28 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
-| [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | 14.87 / 14.45 Gbps | 311.6 µs | 4.30 KiB | 191 KB | ✅ | ✅ | ✅ | ❌ |
-| [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | 13.06 / 12.46 Gbps | 303.9 µs | 19.56 KiB | 384 KB | ✅ | ✅ | ✅ | ✅ |
-| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | 16.35 / 16.57 Gbps | 330.0 µs | 25.71 KiB | 2.46 MB | ✅ | ❌ | ✅ | ✅ (API) |
-| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | **16.87 / 17.03 Gbps** | 325.4 µs | 26.50 KiB | 3.39 MB | ✅ | ✅ | ✅ | ✅ (API) |
-| [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | 7.23 / 7.95 Gbps | 284.2 µs | 20.92 KiB | 3.23 MB | ✅ | ✅ | ✅ | ✅ (API) |
-| [GOST](https://github.com/go-gost/gost) | Go / MIT | 8.63 / 8.91 Gbps | 517.6 µs | 46.74 KiB | 49.9 MB | ✅ | ✅ | ✅ | ✅ |
+| Project | Language / License | Throughput (up / down) | **Download CPU cost** | CONNECT latency | RSS / tunnel | Binary | Core (CONNECT, IPv4/6, DNS) | UDP | Auth | Dest. ACL |
+|---|---|---|---:|---:|---:|---:|:---:|:---:|:---:|:---:|
+| **Vena (this repo)** | Blood / MIT | 15.91 / 16.53 Gbps | **143.4 ms/GiB** | **257.8 µs** (median 244.8) | **1.94 KiB** | 449 KB | ✅ | ❌ | ✅ | ✅ |
+| [microsocks](https://github.com/rofl0r/microsocks) | C / MIT | 8.54 / 8.89 Gbps | 717.8 ms/GiB | 272.4 µs | 17.28 KiB | **23 KB** | ✅ | ❌ | ✅ | ❌ |
+| [HevSocks5Server](https://github.com/heiher/hev-socks5-server) | C / MIT | 14.93 / 15.04 Gbps | 194.7 ms/GiB | 300.7 µs | 4.30 KiB | 191 KB | ✅ | ✅ | ✅ | ❌ |
+| [3proxy](https://github.com/3proxy/3proxy) | C / BSD-style | 11.07 / 12.75 Gbps | 400.0 ms/GiB | 322.7 µs | 19.47 KiB | 384 KB | ✅ | ✅ | ✅ | ✅ |
+| [armon/go-socks5](https://github.com/armon/go-socks5) | Go / MIT | 16.99 / 17.10 Gbps | **122.3 ms/GiB** | 317.4 µs | 24.53 KiB | 2.46 MB | ✅ | ❌ | ✅ | ✅ (API) |
+| [things-go/go-socks5](https://github.com/things-go/go-socks5) | Go / MIT | **16.29 / 16.94 Gbps** | 125.8 ms/GiB | 319.6 µs | 26.94 KiB | 3.39 MB | ✅ | ✅ | ✅ | ✅ (API) |
+| [fast-socks5](https://github.com/dizda/fast-socks5) | Rust / MIT | 7.19 / 7.90 Gbps | 859.5 ms/GiB | 272.4 µs | 20.64 KiB | 3.23 MB | ✅ | ✅ | ✅ | ✅ (API) |
+| [GOST](https://github.com/go-gost/gost) | Go / MIT | 8.99 / 8.45 Gbps | 724.1 ms/GiB | 492.4 µs | 49.80 KiB | 49.9 MB | ✅ | ✅ | ✅ | ✅ |
 
 ✅ supported · ❌ not supported · Auth = RFC 1929 username/password auth · Dest. ACL = destination allow/deny policy (API = programmatic hook).
 
 All rows: 256 MiB × 5 runs, same harness with full-payload verification, auth disabled,
 1,000-tunnel capacity test (`bench/server_benchmarks.json`). Upload uses fixed-length sink
-acknowledgements. Go/Rust rows use minimal wrappers/upstream examples; binary sizes include
+acknowledgements. **Download CPU cost** is proxy CPU time per GiB of downloaded payload measured
+by the same per-process snapshot method for every proxy (summed thread `schedstat` with process
+CPU-tick fallback). Go/Rust rows use minimal wrappers/upstream examples; binary sizes include
 them. Vena's separate 7-run before/after run is in `bench/results-before.json`,
-`bench/results-after.json`, and `bench/results.json` (16.44 / 16.45 Gbps mean on that run). Single-core
-results vary by roughly 5–10% run to run on this virtualized host; compare rows within the same
-harness run.
+`bench/results-after.json`, and `bench/results.json` (16.44 / 16.45 Gbps mean and 145.3 ms/GiB
+download CPU cost on that run). Single-core results vary by roughly 5–10% run to run on this
+virtualized host; compare rows within the same harness run.
 
-**Performance highlight:** Vena's optimized download relay costs **145.3 proxy CPU-ms per GiB**
-(down from 479.5 ms/GiB, **-69.7%**), using only **27.8% of one core** at **16.45 Gbps** on the
-1-vCPU test host.
+**Performance highlight:** Vena's optimized download relay costs **143.4 proxy CPU-ms per GiB**
+in the cross-server benchmark (145.3 ms/GiB in the 7-run before/after run), down from
+**479.5 ms/GiB** baseline (**-70%**) while using only **27.8% of one core** at **16.53 Gbps**.
 
 ## Table of Contents
 
@@ -516,20 +518,22 @@ half-close can be compared fairly. Raw data: `bench/comparison.json`.
 |---|---|---|
 | Build | Blood 0.0.28 `--opt s --lto full` | `cc -O2 -pthread -std=c99 ...` + `strip` |
 | Binary size (dynamic) | 448,928 B (438 KiB) | **23,040 B (22.5 KiB)** |
-| Idle RSS / fds | 2,228 KiB / 8 | **2,032 KiB / 4** |
-| Upload, 256 MiB × 5 (fixed ack) | **16.65 Gbps mean** (15.89–16.99) | 7.37 Gbps mean (6.32–9.02) |
-| Download, 256 MiB × 5 | **17.08 Gbps mean** (16.69–17.40) | 9.39 Gbps mean (9.04–9.91) |
-| CONNECT latency, 300 attempts | **246.8 µs mean**, 239.6 median, 282.8 p95 | 266.2 µs mean, 263.5 median, 328.8 p95 |
-| Echo RTT, 64 B, 600 samples | 49.3 µs mean, 48.0 median, 63.4 p95 | **43.6 µs mean**, 41.7 median, 55.9 p95 |
-| 1,000 concurrent tunnels | **173.3 ms** (5,769/s), peak RSS **4,168 KiB** | 209.8 ms (4,766/s), peak RSS 19,224 KiB |
+| Idle RSS / fds | 2,224 KiB / 8 | **2,024 KiB / 4** |
+| Upload, 256 MiB × 5 (fixed ack) | **16.36 Gbps mean** (14.19–17.00) | 7.55 Gbps mean (7.03–8.14) |
+| Download, 256 MiB × 5 | **17.02 Gbps mean** (16.87–17.17) | 8.63 Gbps mean (8.26–8.89) |
+| **Download CPU cost** | **140.6 ms/GiB** | 744.0 ms/GiB |
+| CONNECT latency, 300 attempts | **244.4 µs mean**, 240.3 median, 286.4 p95 | 276.3 µs mean, 275.7 median, 337.0 p95 |
+| Echo RTT, 64 B, 600 samples | 48.4 µs mean, 47.9 median, 58.0 p95 | **44.8 µs mean**, 42.0 median, 59.3 p95 |
+| 1,000 concurrent tunnels | **178.3 ms** (5,609/s), peak RSS **4,168 KiB** | 207.5 ms (4,820/s), peak RSS 19,224 KiB |
 | Memory per idle tunnel over idle | **1.94 KiB** | 17.28 KiB |
 | RSS after closing 1,000 tunnels | **4,232 KiB** | 15,224 KiB |
 | Destination allowlist / half-close / configurable timeouts | **Yes / Yes / Yes** | No / No / relay `-t` only |
 | User/password authentication | **Yes (RFC 1929, multiple accounts)** | **Yes** (plus auth-once) |
 | UDP / BIND | No | No |
 
-Summary: Vena has ~2× higher measured single-stream throughput, lower CONNECT latency, and
-~9× lower per-tunnel memory, plus RFC 1929 user/password authentication, destination
+Summary: Vena has ~2× higher measured single-stream throughput, ~5× lower download CPU cost,
+lower CONNECT latency, and ~9× lower per-tunnel memory, plus RFC 1929 user/password
+authentication, destination
 allowlisting, async DNS, explicit timeouts, and half-close forwarding. Microsocks has a smaller
 binary, slightly lower idle RSS, and slightly lower echo RTT. Both are single-purpose TCP
 `CONNECT` proxies without UDP/BIND support.
