@@ -27,6 +27,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
             std.sys.Stdio.write_out("socks5 $VERSION\n") ?? ()
             0
         },
-        .Run => run_server(move cfg),
+        .Run => provide { LinuxSpliceSys } { run_server(move cfg) },
     }
 }

@@ -1,0 +1,270 @@
+/// Linux zero-copy relay primitives using splice(2) through one shared pipe.
+///
+/// Only one event-loop thread relays at a time, so one non-blocking pipe pair can be reused by
+/// every tunnel. Data moves socket -> pipe -> socket in kernel space; if the destination socket
+/// applies backpressure, the unaccepted pipe tail is copied into the connection's bounded
+/// userspace fallback buffer so the shared pipe is always empty between operations. When the
+/// runtime probe fails (non-Linux, seccomp or missing splice), `SplicePipe.ok` is false and the
+/// original portable buffered relay path is used unchanged.
+namespace socks5
+
+pub const SPLICE_F_NONBLOCK: u32 = 2
+pub const SPLICE_PIPE_BYTES: u64 = 262_144
+const F_SETPIPE_SZ: i32 = 1031
+const F_GETPIPE_SZ: i32 = 1032
+const SIG_IGN: u64 = 1
+
+@repr(C)
+@derive(Copy)
+pub struct PipeFds {
+    pub read: i32,
+    pub write: i32,
+}
+
+priv extern service LinuxSpliceSys {
+    @target(os: "linux")
+    fn pipe2(mut fds: PipeFds, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    @target(os: "linux")
+    fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
+    @target(os: "linux")
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    @target(os: "linux")
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    @target(os: "linux")
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    @target(os: "linux")
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+}
+
+@derive(Copy)
+pub struct SplicePipe {
+    pub ok: bool,
+    pub read_fd: i32,
+    pub write_fd: i32,
+    pub cap: u64,
+}
+
+pub fn SplicePipe.disabled() -> SplicePipe {
+    SplicePipe { ok: false, read_fd: -1, write_fd: -1, cap: 0 }
+}
+
+@derive(Copy, std.Eq)
+pub enum SpliceStep {
+    Moved { n: u64 }
+    Blocked
+    Eof
+    Failed
+    Unsupported
+    Backpressured { pending: u64 }
+    Fallback { pending: u64 }
+}
+
+priv fn close_fd_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+priv fn sys_splice(fd_in: i32, fd_out: i32, len: u64) -> Result<i64, i32> needs { LinuxSpliceSys } {
+    if !(std.os.target() is .Linux) {
+        return .Err(std.os.ENOSYS)
+    }
+    try {
+        .Ok(LinuxSpliceSys.splice(fd_in, 0u64, fd_out, 0u64, len, SPLICE_F_NONBLOCK)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn sys_read(fd: i32, mut buf: [u8]) -> Result<i64, i32> needs { LinuxSpliceSys } {
+    if !(std.os.target() is .Linux) {
+        return .Err(std.os.ENOSYS)
+    }
+    try {
+        .Ok(LinuxSpliceSys.read(fd, mut buf)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn clear_pipe(pipe: SplicePipe) needs { LinuxSpliceSys } {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    let scratch: [u8; 4096] = [0u8; 4096]
+    while true {
+        match sys_read(pipe.read_fd, mut scratch) {
+            .Ok(0) => break,
+            .Ok(n) => if n <= 0i64 { break },
+            .Err(code) => if code != std.os.EINTR { break },
+        }
+    }
+}
+
+/// Drains `count` bytes from the shared splice pipe into an empty bounded fallback buffer.
+/// On failure the pipe is emptied so the next tunnel can reuse it safely.
+pub fn splice_drain_pending(pipe: SplicePipe, count: u64, mut dst: std.bytes.Bytes) -> bool needs { LinuxSpliceSys } {
+    if !(std.os.target() is .Linux) || dst.len() != 0 {
+        clear_pipe(pipe)
+        return false
+    }
+    dst.resize(count, 0u8)
+    let filled: u64 = 0
+    while filled < count {
+        let slice = dst.slice_mut(filled, count)
+        match sys_read(pipe.read_fd, mut slice) {
+            .Ok(n) => {
+                if n <= 0i64 {
+                    break
+                }
+                filled += n.to_u64()
+            },
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                break
+            },
+        }
+    }
+    dst.truncate(filled)
+    if filled != count {
+        clear_pipe(pipe)
+        return false
+    }
+    true
+}
+
+pub fn splice_pipe_init() -> SplicePipe needs { std.sys.Net, LinuxSpliceSys } {
+    if !(std.os.target() is .Linux) {
+        return SplicePipe.disabled()
+    }
+    let _ = LinuxSpliceSys.signal(std.os.SIGPIPE, SIG_IGN)
+    let flags: i32 = std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let p1 = PipeFds { read: -1, write: -1 }
+    let p2 = PipeFds { read: -1, write: -1 }
+    let r1: Result<i32, i32> = try { .Ok(LinuxSpliceSys.pipe2(mut p1, flags)?) } catch { std.os.Errno { code } => .Err(code) }
+    if r1.is_err() {
+        return SplicePipe.disabled()
+    }
+    let r2: Result<i32, i32> = try { .Ok(LinuxSpliceSys.pipe2(mut p2, flags)?) } catch { std.os.Errno { code } => .Err(code) }
+    if r2.is_err() {
+        close_fd_raw(p1.read)
+        close_fd_raw(p1.write)
+        return SplicePipe.disabled()
+    }
+    let one: [u8; 1] = [0x5au8]
+    let wrote: Result<i64, i32> = try { .Ok(LinuxSpliceSys.write(p1.write, one)?) } catch { std.os.Errno { code } => .Err(code) }
+    let moved: Result<i64, i32> = if wrote.is_ok() {
+        sys_splice(p1.read, p2.write, 1u64)
+    } else {
+        .Err(0)
+    }
+    close_fd_raw(p2.read)
+    close_fd_raw(p2.write)
+    let ok: bool = match (wrote, moved) {
+        (.Ok(w), .Ok(m)) => w == 1i64 && m == 1i64,
+        _ => false,
+    }
+    if !ok {
+        close_fd_raw(p1.read)
+        close_fd_raw(p1.write)
+        return SplicePipe.disabled()
+    }
+    let _ = try { LinuxSpliceSys.fcntl(p1.read, F_SETPIPE_SZ, SPLICE_PIPE_BYTES.to_i32())? } catch { std.os.Errno { .. } => 0i32 }
+    let actual: Result<i32, i32> = try { .Ok(LinuxSpliceSys.fcntl(p1.read, F_GETPIPE_SZ, 0i32)?) } catch { std.os.Errno { code } => .Err(code) }
+    let cap: u64 = match actual {
+        .Ok(v) => if v > 0i32 { v.to_u64() } else { 65_536u64 },
+        .Err(_) => 65_536u64,
+    }
+    SplicePipe { ok: true, read_fd: p1.read, write_fd: p1.write, cap }
+}
+
+pub fn splice_pipe_close(pipe: SplicePipe) needs { std.sys.Net } {
+    close_fd_raw(pipe.read_fd)
+    close_fd_raw(pipe.write_fd)
+}
+
+/// Moves bytes from socket `in_fd` to socket `out_fd` through the shared pipe with splice(2).
+/// If `out_fd` is backpressured, the unaccepted tail is copied into `fallback` (which must be
+/// empty) so the shared pipe is always left empty before returning.
+pub fn splice_once(pipe: SplicePipe, in_fd: i32, out_fd: i32) -> SpliceStep needs { LinuxSpliceSys } {
+    if !(std.os.target() is .Linux) || !pipe.ok || in_fd < 0i32 || out_fd < 0i32 {
+        return .Unsupported
+    }
+    let got: u64 = 0
+    let saw_eof: bool = false
+    let unsupported: bool = false
+    while got < pipe.cap {
+        let want: u64 = pipe.cap - got
+        match sys_splice(in_fd, pipe.write_fd, want) {
+            .Ok(rc) => {
+                if rc > 0i64 {
+                    got += rc.to_u64()
+                } else if rc == 0i64 {
+                    saw_eof = true
+                    break
+                } else {
+                    if got > 0u64 {
+                        clear_pipe(pipe)
+                    }
+                    return .Failed
+                }
+            },
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    break
+                }
+                if code == std.os.ENOSYS || code == std.os.EINVAL {
+                    if got == 0u64 {
+                        unsupported = true
+                        break
+                    }
+                    break
+                }
+                if got > 0u64 {
+                    clear_pipe(pipe)
+                }
+                return .Failed
+            },
+        }
+    }
+    if got == 0u64 {
+        if unsupported {
+            return .Unsupported
+        }
+        if saw_eof {
+            return .Eof
+        }
+        return .Blocked
+    }
+    let pending: u64 = got
+    while pending > 0u64 {
+        match sys_splice(pipe.read_fd, out_fd, pending) {
+            .Ok(rc) => {
+                if rc <= 0i64 {
+                    clear_pipe(pipe)
+                    return .Failed
+                }
+                pending -= rc.to_u64()
+            },
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    return .Backpressured { pending }
+                }
+                if code == std.os.ENOSYS || code == std.os.EINVAL {
+                    return .Fallback { pending }
+                }
+                clear_pipe(pipe)
+                return .Failed
+            },
+        }
+    }
+    .Moved { n: got }
+}

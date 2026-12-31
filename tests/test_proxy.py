@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """RFC 1928 compliance, malformed-input, failure, limit and timeout tests for socks5."""
 import errno
+import hashlib
 import os
+import random
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -763,6 +766,224 @@ class ProxyTests(unittest.TestCase):
             time.sleep(0.2)
             self.assertLessEqual(px.fd_count(), base + 1)
             px.assert_alive()
+
+
+    def test_slow_receiver_backpressure_and_integrity(self):
+        payload = random.Random(101).randbytes(4 * 1024 * 1024)
+
+        def handler(conn, _addr):
+            conn.sendall(payload)
+
+        svc = TcpService(handler)
+        try:
+            with Proxy("--max-conns", "16", "--idle-timeout", "0") as px:
+                c = SocksClient(px.port, timeout=15)
+                c.connect("127.0.0.1", svc.port)
+                # Do not read while the target pumps 4 MiB: proxy must apply backpressure and
+                # preserve every byte in its bounded buffer instead of dropping or blocking.
+                time.sleep(0.25)
+                got = bytearray()
+                while len(got) < len(payload):
+                    chunk = c.sock.recv(min(65536, len(payload) - len(got)))
+                    if not chunk:
+                        break
+                    got += chunk
+                    if len(got) % (128 * 1024) == 0:
+                        time.sleep(0.002)
+                self.assertEqual(bytes(got), payload)
+                c.close()
+                px.assert_alive()
+        finally:
+            svc.close()
+
+    def test_slow_upstream_backpressure_and_integrity(self):
+        payload = random.Random(202).randbytes(4 * 1024 * 1024)
+        want_digest = hashlib.sha256(payload).digest()
+        outcome = []
+
+        def handler(conn, _addr):
+            # Stall before reading so the proxy's client->upstream path hits send backpressure.
+            time.sleep(0.3)
+            h = hashlib.sha256()
+            left = len(payload)
+            while left > 0:
+                chunk = conn.recv(min(65536, left))
+                if not chunk:
+                    break
+                h.update(chunk)
+                left -= len(chunk)
+            conn.sendall(b"ok" if (left == 0 and h.digest() == want_digest) else b"bad")
+            outcome.append(left == 0 and h.digest() == want_digest)
+
+        svc = TcpService(handler)
+        try:
+            with Proxy("--max-conns", "16", "--idle-timeout", "0") as px:
+                c = SocksClient(px.port, timeout=15)
+                c.connect("127.0.0.1", svc.port)
+                c.sock.sendall(payload)
+                self.assertEqual(recv_exact(c.sock, 2), b"ok")
+                c.close()
+                deadline = time.time() + 2.0
+                while not outcome and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(outcome, [True])
+                px.assert_alive()
+        finally:
+            svc.close()
+
+    def test_simultaneous_bidirectional_transfer(self):
+        upload = random.Random(303).randbytes(2 * 1024 * 1024)
+        download = random.Random(404).randbytes(2 * 1024 * 1024)
+        target_ok = []
+
+        def handler(conn, _addr):
+            try:
+                sender = threading.Thread(target=conn.sendall, args=(download,), daemon=True)
+                sender.start()
+                got = bytearray()
+                while len(got) < len(upload):
+                    chunk = conn.recv(min(65536, len(upload) - len(got)))
+                    if not chunk:
+                        break
+                    got += chunk
+                sender.join(timeout=10)
+                target_ok.append(bytes(got) == upload and not sender.is_alive())
+            except Exception:
+                target_ok.append(False)
+
+        svc = TcpService(handler)
+        try:
+            with Proxy("--max-conns", "16", "--idle-timeout", "0") as px:
+                c = SocksClient(px.port, timeout=15)
+                c.connect("127.0.0.1", svc.port)
+                sender_state = []
+
+                def send_upload():
+                    try:
+                        c.sock.sendall(upload)
+                        sender_state.append(True)
+                    except Exception:
+                        sender_state.append(False)
+
+                t = threading.Thread(target=send_upload)
+                t.start()
+                got = bytearray()
+                while len(got) < len(download):
+                    chunk = c.sock.recv(min(65536, len(download) - len(got)))
+                    if not chunk:
+                        break
+                    got += chunk
+                t.join(timeout=10)
+                self.assertEqual(bytes(got), download)
+                self.assertEqual(sender_state, [True])
+                self.assertFalse(t.is_alive())
+                deadline = time.time() + 2.0
+                while not target_ok and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(target_ok, [True])
+                c.close()
+                px.assert_alive()
+        finally:
+            svc.close()
+
+    def test_interrupted_transfers_cleanup(self):
+        payload = random.Random(505).randbytes(2 * 1024 * 1024)
+
+        def source_handler(conn, _addr):
+            try:
+                conn.sendall(payload)
+            except OSError:
+                pass
+
+        def sink_handler(conn, _addr):
+            try:
+                while conn.recv(65536):
+                    pass
+            except OSError:
+                pass
+
+        source = TcpService(source_handler)
+        sink = TcpService(sink_handler)
+        try:
+            with Proxy("--max-conns", "64", "--idle-timeout", "0") as px:
+                time.sleep(0.05)
+                base = px.fd_count()
+                linger = struct.pack("ii", 1, 0)
+                for i in range(8):
+                    # Abort while download data is in flight (client RST -> proxy write error).
+                    c = SocksClient(px.port, timeout=5)
+                    c.connect("127.0.0.1", source.port)
+                    recv_exact(c.sock, 1024)
+                    c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                    c.close()
+                    # Abort while upload data is in flight (client RST -> proxy read error).
+                    c = SocksClient(px.port, timeout=5)
+                    c.connect("127.0.0.1", sink.port)
+                    c.sock.sendall(b"x" * 65536)
+                    c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                    c.close()
+                deadline = time.time() + 5.0
+                while time.time() < deadline and px.fd_count() > base + 1:
+                    time.sleep(0.05)
+                self.assertLessEqual(px.fd_count(), base + 1)
+                px.assert_alive()
+                # Proxy still relays normally after abrupt disconnects.
+                echo = TcpService(echo_handler)
+                try:
+                    c = SocksClient(px.port, timeout=5)
+                    c.connect("127.0.0.1", echo.port)
+                    c.sock.sendall(b"still-healthy")
+                    self.assertEqual(recv_exact(c.sock, 13), b"still-healthy")
+                    c.close()
+                finally:
+                    echo.close()
+        finally:
+            source.close()
+            sink.close()
+
+    def test_fragmented_ipv6_handshake(self):
+        if self.echo6 is None:
+            self.skipTest("IPv6 loopback unavailable")
+        with Proxy() as px:
+            c = SocksClient(px.port, timeout=5)
+            for b in b"\x05\x02\x02\x00":
+                c.sock.sendall(bytes([b]))
+                time.sleep(0.002)
+            self.assertEqual(recv_exact(c.sock, 2), b"\x05\x00")
+            req = (bytes([5, 1, 0, 4]) + socket.inet_pton(socket.AF_INET6, "::1")
+                   + self.echo6.port.to_bytes(2, "big"))
+            for b in req:
+                c.sock.sendall(bytes([b]))
+                time.sleep(0.001)
+            rep = recv_exact(c.sock, 10)
+            self.assertEqual(rep[:2], bytes([5, 0]))
+            c.sock.sendall(b"frag6")
+            self.assertEqual(recv_exact(c.sock, 5), b"frag6")
+            c.close()
+            px.assert_alive()
+
+    def test_dns_failure_cleanup_and_health(self):
+        with Proxy("--connect-timeout", "2") as px:
+            time.sleep(0.05)
+            base = px.fd_count()
+            for _ in range(5):
+                c = SocksClient(px.port, timeout=5)
+                self.assertEqual(c.greet(), b"\x05\x00")
+                rep = c.request("no-such-host-for-socks-test.invalid", 80)
+                self.assertEqual(rep[0], 5)
+                self.assertIn(rep[1], (1, 4), rep)
+                self.assertEqual(c.sock.recv(1), b"")
+                c.close()
+            deadline = time.time() + 3.0
+            while time.time() < deadline and px.fd_count() > base + 1:
+                time.sleep(0.05)
+            self.assertLessEqual(px.fd_count(), base + 1)
+            px.assert_alive()
+            c = SocksClient(px.port)
+            c.connect("127.0.0.1", self.echo.port)
+            c.sock.sendall(b"dns-ok")
+            self.assertEqual(recv_exact(c.sock, 6), b"dns-ok")
+            c.close()
 
 
 if __name__ == "__main__":

@@ -11,8 +11,14 @@ const WAKE_TOKEN_RAW: u64 = 18_446_744_069_414_584_321
 /// (513 bytes), or CONNECT request (262 bytes) plus pipelined payload, while keeping idle
 /// half-open connections cheap.
 const SMALL_BUFFER_BYTES: u64 = 640
-/// Fixed relay buffer size per direction. Two buffers exist per established tunnel at most.
+/// Portable buffered relay size per direction (also the fallback drain size when splice is
+/// unavailable or backpressured). Two buffers exist per established tunnel at most.
 const RELAY_BUFFER_BYTES: u64 = 65_536
+/// Keep short-lived/interactive tunnels on the low-latency buffered path; promote sustained
+/// transfers to the Linux splice(2) path once a tunnel has relayed this many bytes.
+const SPLICE_SWITCH_BYTES: u64 = 1_048_576
+/// Maximum retained bytes of recycled relay buffers (8 MiB), independent of buffer size.
+const RELAY_POOL_MAX_BYTES: u64 = 8_388_608
 const NO_FD: i32 = -1
 const GEN_MASK: u64 = 0x3fff_ffff
 const GEN_LIMIT: u32 = 0x3fff_ffff
@@ -56,6 +62,8 @@ struct Conn {
     filter_dns_by_ip: bool,
     targets: Vec<std.sys.SocketAddr>,
     target_idx: u64,
+    relay_bytes: u64,
+    use_splice: bool,
 }
 
 priv fn Conn.new(client_fd: i32, move in_data: std.bytes.Bytes, move out_data: std.bytes.Bytes) -> Conn {
@@ -84,6 +92,8 @@ priv fn Conn.new(client_fd: i32, move in_data: std.bytes.Bytes, move out_data: s
         filter_dns_by_ip: false,
         targets: Vec.new<std.sys.SocketAddr>(),
         target_idx: 0,
+        relay_bytes: 0,
+        use_splice: false,
     }
 }
 
@@ -104,12 +114,15 @@ struct Server {
     relay_pool: Vec<std.bytes.Bytes>,
     max_small_pool: u64,
     max_relay_pool: u64,
+    relay_pool_bytes: u64,
     listener_slot: u64,
     listener_paused: bool,
     active: u64,
     dns_sender: std.sync.Sink<DnsRequest>,
     dns_inbox: std.sync.Channel<DnsResponse>,
     dns_wake_token: std.sys.Token,
+    /// Linux splice(2) relay pipe (ok=false selects the portable buffered relay path).
+    splice: SplicePipe,
 }
 
 @derive(Copy, std.Eq)
@@ -306,10 +319,28 @@ priv fn Server.take_small(mut s: Server) -> std.bytes.Bytes {
 priv fn Server.take_relay(mut s: Server) -> std.bytes.Bytes {
     match s.relay_pool.try_pop() {
         .Some(b) => {
+            let cap: u64 = b.cap()
+            if s.relay_pool_bytes >= cap {
+                s.relay_pool_bytes -= cap
+            } else {
+                s.relay_pool_bytes = 0
+            }
             b.clear()
             b
         },
         .None => std.bytes.Bytes.with_capacity(RELAY_BUFFER_BYTES),
+    }
+}
+
+/// Ensures an empty fallback buffer can hold `need` bytes, reusing a pooled relay buffer first.
+priv fn Server.reserve_fallback(mut s: Server, mut b: std.bytes.Bytes, need: u64) {
+    if b.cap() >= need {
+        return
+    }
+    let old = std.mem.replace<std.bytes.Bytes>(mut b, s.take_relay())
+    s.recycle(move old)
+    if b.cap() < need {
+        b.reserve(need)
     }
 }
 
@@ -320,7 +351,8 @@ priv fn Server.recycle(mut s: Server, move b: std.bytes.Bytes) {
     }
     b.clear()
     if cap >= RELAY_BUFFER_BYTES {
-        if s.relay_pool.len() < s.max_relay_pool {
+        if s.relay_pool.len() < s.max_relay_pool && s.relay_pool_bytes + cap <= RELAY_POOL_MAX_BYTES {
+            s.relay_pool_bytes += cap
             s.relay_pool.push(move b)
         }
     } else if s.small_pool.len() < s.max_small_pool {
@@ -756,7 +788,7 @@ priv fn settle(mut s: Server, slot: u64, gen: u32, mut c: Conn) -> bool needs { 
     update_interests(mut s, slot, gen, mut c)
 }
 
-priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Clock, LinuxSpliceSys } {
     match c.phase {
         .Greeting | .Authenticating | .Request => {
             if readable || hangup || error {
@@ -791,15 +823,56 @@ priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable
         .Relaying => {
             if readable || hangup || error {
                 if !c.c2s_eof && c.in_data.len() == 0 {
-                    if c.in_data.cap() < RELAY_BUFFER_BYTES {
-                        let old = std.mem.replace<std.bytes.Bytes>(mut c.in_data, s.take_relay())
-                        s.recycle(move old)
+                    let handled: bool = false
+                    if s.splice.ok && c.use_splice {
+                        match splice_once(s.splice, c.client_fd, c.upstream_fd) {
+                            .Moved { n: _ } => {
+                                c.last_activity_ns = std.sys.Clock.now()
+                                handled = true
+                            },
+                            .Blocked => handled = true,
+                            .Eof => {
+                                c.c2s_eof = true
+                                handled = true
+                            },
+                            .Failed => return false,
+                            .Unsupported => s.splice.ok = false,
+                            .Backpressured { pending } => {
+                                s.reserve_fallback(mut c.in_data, pending)
+                                if !splice_drain_pending(s.splice, pending, mut c.in_data) {
+                                    return false
+                                }
+                                c.last_activity_ns = std.sys.Clock.now()
+                                handled = true
+                            },
+                            .Fallback { pending } => {
+                                s.reserve_fallback(mut c.in_data, pending)
+                                if !splice_drain_pending(s.splice, pending, mut c.in_data) {
+                                    return false
+                                }
+                                c.last_activity_ns = std.sys.Clock.now()
+                                s.splice.ok = false
+                                handled = true
+                            },
+                        }
                     }
-                    match recv_raw(c.client_fd, mut c.in_data, RELAY_BUFFER_BYTES) {
-                        .Moved { n: _ } => c.last_activity_ns = std.sys.Clock.now(),
-                        .Blocked => (),
-                        .Eof => c.c2s_eof = true,
-                        .Failed => return false,
+                    if !handled {
+                        if c.in_data.cap() < RELAY_BUFFER_BYTES {
+                            let old = std.mem.replace<std.bytes.Bytes>(mut c.in_data, s.take_relay())
+                            s.recycle(move old)
+                        }
+                        match recv_raw(c.client_fd, mut c.in_data, RELAY_BUFFER_BYTES) {
+                            .Moved { n } => {
+                                c.last_activity_ns = std.sys.Clock.now()
+                                c.relay_bytes += n
+                                if c.relay_bytes >= SPLICE_SWITCH_BYTES {
+                                    c.use_splice = true
+                                }
+                            },
+                            .Blocked => (),
+                            .Eof => c.c2s_eof = true,
+                            .Failed => return false,
+                        }
                     }
                 }
             }
@@ -809,7 +882,7 @@ priv fn process_client(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable
     }
 }
 
-priv fn process_upstream(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn process_upstream(mut s: Server, slot: u64, gen: u32, mut c: Conn, readable: bool, writable: bool, hangup: bool, error: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, LinuxSpliceSys } {
     if c.phase is .Connecting {
         let ready: bool = writable || hangup || error
         if ready {
@@ -835,15 +908,56 @@ priv fn process_upstream(mut s: Server, slot: u64, gen: u32, mut c: Conn, readab
             return false
         }
         if (readable || hangup || error) && !c.s2c_eof && c.out_data.len() == 0 {
-            if c.out_data.cap() < RELAY_BUFFER_BYTES {
-                let old = std.mem.replace<std.bytes.Bytes>(mut c.out_data, s.take_relay())
-                s.recycle(move old)
+            let handled: bool = false
+            if s.splice.ok && c.use_splice {
+                match splice_once(s.splice, c.upstream_fd, c.client_fd) {
+                    .Moved { n: _ } => {
+                        c.last_activity_ns = std.sys.Clock.now()
+                        handled = true
+                    },
+                    .Blocked => handled = true,
+                    .Eof => {
+                        c.s2c_eof = true
+                        handled = true
+                    },
+                    .Failed => return false,
+                    .Unsupported => s.splice.ok = false,
+                    .Backpressured { pending } => {
+                        s.reserve_fallback(mut c.out_data, pending)
+                        if !splice_drain_pending(s.splice, pending, mut c.out_data) {
+                            return false
+                        }
+                        c.last_activity_ns = std.sys.Clock.now()
+                        handled = true
+                    },
+                    .Fallback { pending } => {
+                        s.reserve_fallback(mut c.out_data, pending)
+                        if !splice_drain_pending(s.splice, pending, mut c.out_data) {
+                            return false
+                        }
+                        c.last_activity_ns = std.sys.Clock.now()
+                        s.splice.ok = false
+                        handled = true
+                    },
+                }
             }
-            match recv_raw(c.upstream_fd, mut c.out_data, RELAY_BUFFER_BYTES) {
-                .Moved { n: _ } => c.last_activity_ns = std.sys.Clock.now(),
-                .Blocked => (),
-                .Eof => c.s2c_eof = true,
-                .Failed => return false,
+            if !handled {
+                if c.out_data.cap() < RELAY_BUFFER_BYTES {
+                    let old = std.mem.replace<std.bytes.Bytes>(mut c.out_data, s.take_relay())
+                    s.recycle(move old)
+                }
+                match recv_raw(c.upstream_fd, mut c.out_data, RELAY_BUFFER_BYTES) {
+                    .Moved { n } => {
+                        c.last_activity_ns = std.sys.Clock.now()
+                        c.relay_bytes += n
+                        if c.relay_bytes >= SPLICE_SWITCH_BYTES {
+                            c.use_splice = true
+                        }
+                    },
+                    .Blocked => (),
+                    .Eof => c.s2c_eof = true,
+                    .Failed => return false,
+                }
             }
         }
         let _ = writable
@@ -1021,7 +1135,7 @@ priv fn accept_client(mut s: Server, client_fd: i32) needs { std.sys.Net, std.sy
     put_conn(mut s, slot, move c)
 }
 
-priv fn handle_client_event(mut s: Server, slot: u64, gen: u32, readable: bool, writable: bool, hangup: bool, error: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn handle_client_event(mut s: Server, slot: u64, gen: u32, readable: bool, writable: bool, hangup: bool, error: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, LinuxSpliceSys } {
     if !slot_matches(s, slot, gen) {
         return
     }
@@ -1036,7 +1150,7 @@ priv fn handle_client_event(mut s: Server, slot: u64, gen: u32, readable: bool, 
     }
 }
 
-priv fn handle_upstream_event(mut s: Server, slot: u64, gen: u32, readable: bool, writable: bool, hangup: bool, error: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn handle_upstream_event(mut s: Server, slot: u64, gen: u32, readable: bool, writable: bool, hangup: bool, error: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, LinuxSpliceSys } {
     if !slot_matches(s, slot, gen) {
         return
     }
@@ -1051,7 +1165,7 @@ priv fn handle_upstream_event(mut s: Server, slot: u64, gen: u32, readable: bool
     }
 }
 
-priv fn handle_event(mut s: Server, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn handle_event(mut s: Server, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, LinuxSpliceSys } {
     let raw: u64 = ev.token.raw
     if raw == LISTENER_TOKEN_RAW {
         handle_listener(mut s)
@@ -1091,7 +1205,7 @@ priv fn handle_event(mut s: Server, ev: std.sys.PollEvent) needs { std.sys.Poll,
 }
 
 /// Runs the proxy event loop until the poller fails.
-pub fn run_server(move cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Stdio } {
+pub fn run_server(move cfg: Config) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Stdio, LinuxSpliceSys } {
     let result: Result<(), std.sys.IoError> = try {
         run_loop(move cfg)?
         .Ok(())
@@ -1114,7 +1228,7 @@ priv fn listen_options_for(ip: std.sys.IpAddr) -> std.sys.ListenOptions {
     }
 }
 
-priv fn run_loop(move cfg: Config) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_loop(move cfg: Config) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Stdio, LinuxSpliceSys } fails { std.sys.IoError } {
     let listen_addr = std.sys.SocketAddr.from_ip(cfg.listen_ip, cfg.port)
     let listener: std.os.Fd = std.sys.Net.listen(listen_addr, listen_options_for(cfg.listen_ip))?
     let actual_port: u16 = try {
@@ -1216,6 +1330,7 @@ priv fn run_loop(move cfg: Config) -> () needs { std.sys.Net, std.sys.Poll, std.
     let wanted_relay: u64 = cfg.max_connections * 2
     let max_relay: u64 = if wanted_relay < 128 { wanted_relay } else { 128 }
     let listener_slot: u64 = cfg.max_connections
+    let splice = splice_pipe_init()
     let s = Server {
         cfg,
         poll,
@@ -1228,12 +1343,14 @@ priv fn run_loop(move cfg: Config) -> () needs { std.sys.Net, std.sys.Poll, std.
         relay_pool: Vec.new<std.bytes.Bytes>(),
         max_small_pool: max_small,
         max_relay_pool: max_relay,
+        relay_pool_bytes: 0,
         listener_slot,
         listener_paused: false,
         active: 0,
         dns_sender: req_sender,
         dns_inbox: resp_ch,
         dns_wake_token: waker_token,
+        splice,
     }
     std.sys.Stdio.eprintln("socks5: listening on $bound_text")
 
@@ -1278,6 +1395,7 @@ priv fn run_loop(move cfg: Config) -> () needs { std.sys.Net, std.sys.Poll, std.
     let _ = std.sys.Thread.join(move h1)
     std.sync.Channel.release(move s.dns_inbox)
     std.sys.Waker.release(move waker)
+    splice_pipe_close(s.splice)
     close_raw(s.listener_fd)
     std.sys.Poll.close(mut s.poll) ?? ()
 
