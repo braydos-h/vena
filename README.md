@@ -46,6 +46,10 @@ them. Vena's separate 7-run before/after run is in `bench/results-before.json`,
 results vary by roughly 5–10% run to run on this virtualized host; compare rows within the same
 harness run.
 
+**Performance highlight:** Vena's optimized download relay costs **145.3 proxy CPU-ms per GiB**
+(down from 479.5 ms/GiB, **-69.7%**), using only **27.8% of one core** at **16.45 Gbps** on the
+1-vCPU test host.
+
 ## Table of Contents
 
 - [Performance and Feature Comparison](#performance-and-feature-comparison)
@@ -457,7 +461,8 @@ python3 bench/run_bench.py --proxy socks5 --label optimized \
 | Upload throughput, 256 MiB × 7 | 12.121 Gbps mean (12.144 median) | **16.439 Gbps mean (16.402 median)** | **+35.6%** |
 | Download throughput, 256 MiB × 7 | 11.841 Gbps mean (11.846 median) | **16.452 Gbps mean (16.599 median)** | **+38.9%** |
 | Proxy CPU during transfer | 66.35% / 65.92% of one core | **28.13% / 27.81% of one core** | ~2.4× lower |
-| Proxy CPU per GiB | 472.8 / 479.5 ms/GiB | **147.1 / 145.3 ms/GiB** | -68.9% / -69.7% |
+| **Download proxy CPU cost** | 479.5 ms/GiB | **145.3 ms/GiB** | **-69.7%** |
+| Upload proxy CPU cost | 472.8 ms/GiB | **147.1 ms/GiB** | -68.9% |
 | Estimated proxy cycles/byte | 1.501 / 1.522 | **0.467 / 0.461** | ~3.2–3.3× lower |
 | Direct TCP baseline (no proxy) | 37.236 / 32.215 Gbps | 33.176 / 30.969 Gbps | same binary/harness; host variance |
 | Parallel 4 × 64 MiB upload / download | 9.370 / 9.800 Gbps | **13.578 / 13.913 Gbps** | **+44.9% / +42.0%** |
@@ -743,10 +748,11 @@ tests with clean `blood check` and `blood lint`.
 **Measured highlights** (1 logical vCPU, Linux x86-64 loopback; full tables in
 [Performance](#performance), raw `bench/results-after.json`, and `PERFORMANCE.md`):
 
-- **16.44 Gbps mean upload and 16.45 Gbps mean download** on 256 MiB × 7 transfers
-  (+35.6% / +38.9% vs the unchanged baseline of 12.12 / 11.84 Gbps); proxy CPU ~147 / ~145
-  CPU-ms per GiB (down from ~473 / ~479), estimated 0.47 / 0.46 cycles/byte; 2,744 KiB peak
-  RSS during transfer with a bounded 8 MiB relay-buffer pool.
+- **145.3 proxy CPU-ms per GiB downloaded** (down from 479.5 ms/GiB, **-69.7%**) — the headline
+  efficiency gain — while averaging **16.45 Gbps download and 16.44 Gbps upload** on 256 MiB × 7
+  transfers (+38.9% / +35.6% vs the unchanged baseline of 11.84 / 12.12 Gbps); estimated
+  0.46 / 0.47 cycles/byte; 2,744 KiB peak RSS during transfer with a bounded 8 MiB
+  relay-buffer pool.
 - Direct TCP no-proxy baseline 33.2 / 31.0 Gbps on the same one-vCPU host with the same
   loadgen and verification.
 - 254.8 µs mean / 246.4 µs median SOCKS5 `CONNECT` latency and 49.0 µs mean 64-byte tunnel

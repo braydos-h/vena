@@ -67,6 +67,10 @@ builds are compared under identical, trustworthy conditions:
 
 ## 3. Before/after results
 
+**Headline result:** Vena's download relay now costs **145.3 proxy CPU-ms per GiB** (down from
+**479.5 ms/GiB**, a **-69.7%** reduction) while reaching **16.45 Gbps** mean download throughput
+on the 1-vCPU test host.
+
 Same 256 MiB transfers, same single vCPU, same harness/loadgen (`bench/results-before.json`
 vs `bench/results-after.json`). `opt s` size build retained for both; only the relay
 implementation changed.
@@ -78,8 +82,10 @@ implementation changed.
 | Download throughput, mean (median) | 11.841 (11.846) Gbps | **16.452 (16.599) Gbps** | **+38.9%** |
 | Download range (7 runs) | 10.795–12.984 Gbps | 16.034–16.782 Gbps | CV 5.58% → 1.77% |
 | Aggregate upload / download | 12.055 / 11.810 Gbps | **16.433 / 16.447 Gbps** | +36.3% / +39.3% |
-| Proxy CPU, upload | 66.35% of one core | **28.13%** | 472.8 → **147.1 CPU-ms/GiB** (-68.9%) |
-| Proxy CPU, download | 65.92% of one core | **27.81%** | 479.5 → **145.3 CPU-ms/GiB** (-69.7%) |
+| **Download proxy CPU cost** | 479.5 CPU-ms/GiB | **145.3 CPU-ms/GiB** | **-69.7%** |
+| **Download proxy CPU during transfer** | 65.92% of one core | **27.81% of one core** | ~2.4× lower |
+| Upload proxy CPU cost | 472.8 CPU-ms/GiB | **147.1 CPU-ms/GiB** | -68.9% |
+| Upload proxy CPU during transfer | 66.35% of one core | **28.13% of one core** | ~2.4× lower |
 | Proxy estimated cycles/byte, upload / download | 1.501 / 1.522 | **0.467 / 0.461** | ~3.2–3.3× lower |
 | Direct TCP baseline, upload | 37.236 Gbps (CV 9.4%) | 33.176 Gbps (CV 11.3%) | unchanged binary/harness; host variance |
 | Direct TCP baseline, download | 32.215 Gbps (CV 6.7%) | 30.969 Gbps (CV 7.6%) | unchanged |
