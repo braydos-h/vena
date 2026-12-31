@@ -1,12 +1,132 @@
-# socks5 — a native Blood SOCKS5 CONNECT proxy
+# Vena — a native Blood SOCKS5 CONNECT proxy
 
-A lightweight, event-driven SOCKS5 proxy written from scratch in **Blood** (RFC 1928).
-The entire proxy, DNS worker pool, tests, and native benchmark client are Blood code over
-`std.sys` (`Net`, `Poll`, `Clock`, `Dns`, `Threads`, `sync.Channel`, `Waker`); no FFI,
-C library, or third-party package is used by the proxy.
+**Vena** (Blood package and executable name `socks5`) is a lightweight, event-driven SOCKS5 proxy
+written from scratch in **Blood** (RFC 1928). The entire proxy, DNS worker pool, tests, and native
+benchmark client are Blood code over `std.sys` (`Net`, `Poll`, `Clock`, `Dns`, `Threads`,
+`sync.Channel`, `Waker`); no FFI, C library, or third-party package is used by the proxy.
 
 Pinned compiler: **Blood 0.0.28** (`#de7e0ab5`, store vintage `#b6a0044a`). Build requires
 Clang 16+ (as required by Blood) and a working `blood` in `PATH`.
+
+## Public Report
+
+**Project:** Vena — a Blood-native SOCKS5 CONNECT proxy  
+**Version:** 0.1.0 (report date: 2026-12-31)  
+**License:** MIT  
+**Repository:** local git repository (`main` branch); no public remote has been pushed yet  
+**Pinned toolchain:** Blood 0.0.28 (`#de7e0ab5`, store vintage `#b6a0044a`)
+
+### Executive summary
+
+Vena is a single-purpose SOCKS5 proxy written natively in Blood. It implements RFC 1928 no-auth
+`CONNECT` for IPv4, IPv6, and domain names, with a non-blocking `std.sys.Poll` event loop, two
+dedicated DNS worker threads, bounded reusable buffers, configurable connection limits and
+timeouts, and an approved-destination rule language (host, wildcard subdomain, IPv4/IPv6 CIDR,
+optional port). It passes all 21 Blood unit tests and all 27 Python integration/compliance tests,
+with a clean `blood check` and `blood lint`.
+
+Measured on a single-CPU Linux x86-64 loopback environment, the release build (`440,736` bytes)
+reaches **12.46 Gbps mean upload** and **13.11 Gbps mean download** with a 256 MiB transfer,
+**245.8 µs mean SOCKS5 CONNECT latency**, **49.8 µs mean 64-byte echo RTT**, and **1,000
+concurrent established tunnels** at **1.43 KiB RSS per idle tunnel**. A 5-second mixed soak
+completed **32,007 operations with zero errors and zero leaked file descriptors**.
+
+### Scope and protocol compliance
+
+- **Supported:** RFC 1928 greeting with no-auth method selection, `CONNECT` (`CMD=1`), `ATYP=1`
+  IPv4, `ATYP=3` domain (resolved asynchronously through the OS resolver), `ATYP=4` IPv6, partial
+  reads/writes, pipelined greeting/request/payload, TCP half-close propagation, destination
+  allowlists, max-connection limit, handshake/connect/idle timeouts, IPv4 and IPv6 listeners.
+- **Rejected cleanly:** unsupported commands (`BIND`, `UDP ASSOCIATE`) reply `0x07`; unsupported
+  address types reply `0x08`; destinations outside `--allow` reply `0x02`; DNS failure replies
+  `0x04`; refused dials reply `0x05`; connect/DNS timeouts reply `0x06`; malformed greetings and
+  requests close or return the appropriate general-failure reply.
+- **Deliberately unsupported in 0.1.0:** authentication beyond no-auth, UDP relay, `BIND`,
+  encryption/TLS, graceful shutdown drain, logging/metrics endpoints, and runtime configuration
+  reload.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `blood check` | clean |
+| `blood lint` | 0 findings |
+| `blood test --all-reaching` | 21/21 Blood tests passed |
+| `python3 tests/test_proxy.py` | 27/27 integration tests passed |
+| Soak + fd cleanup | 0 errors, fds returned to idle baseline |
+
+The Blood tests cover wire parsing at every truncation boundary, malformed request variants,
+reply encodings and errno-to-reply mapping, CLI validation, and allowlist parsing/matching
+(exact/suffix domains, IPv4/IPv6 CIDR, ports). The Python tests exercise real sockets against the
+compiled binary: IPv4/IPv6/domain tunnels, fragmented and pipelined handshakes, auth rejection,
+unsupported commands/address types, malformed inputs, mid-handshake disconnects, upstream
+refusal/DNS failure, allowlist enforcement including resolved-IP filtering, concurrent
+full-duplex relays, half-close, connection limits, all timeout modes, default loopback binding,
+IPv6 listener, and descriptor cleanup.
+
+### Measured performance and efficiency
+
+Environment: Linux 7.0.0 x86-64 (glibc 2.43), 1 logical CPU, loopback networking; raw data in
+`bench/results.json`.
+
+| Metric | Measured result |
+|---|---|
+| Release binary size (`--opt s --lto full`) | 440,736 bytes (430.4 KiB) |
+| Idle RSS / open fds | 2,220 KiB / 6 fds |
+| Upload throughput (256 MiB × 3) | 12.46 Gbps mean (range 11.53–13.80), ~63% of one core |
+| Download throughput (256 MiB × 3) | 13.11 Gbps mean (range 12.78–13.50), ~61% of one core |
+| SOCKS5 CONNECT latency (200 sequential) | 245.8 µs mean / 240.8 µs median / 288.0 µs p95 |
+| Tunnel echo RTT, 64 B (400 samples) | 49.8 µs mean / 49.2 µs median / 59.5 µs p95 |
+| 1,000 concurrent tunnels | 178.5 ms (5,603 tunnels/s), 0 failed, peak RSS 3,644 KiB |
+| Memory over idle per established tunnel | 1.43 KiB (lazy relay buffer acquisition) |
+| FDs at 1,000 tunnels / after close | 2,006 / 6 (idle baseline) |
+| 5 s soak, 4 workers, mixed valid/malformed/refused | 32,007 ops (~6,401 ops/s), 0 errors, fds 6 → 6 |
+
+All figures are single-core end-to-end numbers: the proxy, load generator, and target share the
+same core, so absolute throughput and run-to-run variance reflect that environment.
+
+### Comparison position
+
+Against **microsocks** (MIT, C, thread-per-client), measured on the same machine with the same
+load generator and target (`bench/comparison.json`): Vena delivered **12.79 Gbps versus
+7.87 Gbps mean upload** and **12.29 Gbps versus 9.90 Gbps mean download**, used **3,648 KiB
+versus 19,228 KiB peak RSS at 1,000 tunnels**, and kept **1.43 KiB versus 17.28 KiB per tunnel**.
+Microsocks wins on binary size (23,040 B vs 440,736 B), idle memory (2,028 KiB vs 2,220 KiB), and
+median echo RTT (42.1 µs vs 50.1 µs), and it offers user/password authentication that Vena does
+not. Vena adds destination allowlisting, async DNS, configurable handshake/connect/idle timeouts,
+half-close propagation, and a smaller steady-state per-tunnel footprint. The wider comparison
+table (HevSocks5Server, 3proxy, armon/go-socks5, things-go/go-socks5, fast-socks5, GOST) is in
+[Comparison with other SOCKS5 repositories](#comparison-with-other-socks5-repositories).
+
+### Risks, limitations, and public-interest notes
+
+- Vena has **no authentication and no transport encryption**. It defaults to `127.0.0.1:1080`;
+  exposing it on a non-loopback address should be protected by host firewall/network policy and
+  a restrictive `--allow` list.
+- `CONNECT` over TCP only: `BIND` and UDP (`UDP ASSOCIATE`) are not implemented.
+- Relay I/O uses one event-loop thread; a process uses one CPU core. DNS uses two fixed worker
+  threads running blocking `getaddrinfo`; in-flight lookups cannot be cancelled, though the
+  client-visible wait is bounded by `--connect-timeout` and late answers are discarded.
+- Timeouts are whole seconds (`0` disables); successful `CONNECT` replies advertise
+  `BND.ADDR=0.0.0.0`, `BND.PORT=0`; there is no graceful drain on signal and only the startup line
+  is logged.
+- Built and measured only on Linux x86-64 with pinned Blood 0.0.28; the code uses Blood's
+  portable `std.sys` APIs but macOS/Windows were not tested. See
+  [Known limitations](#known-limitations) for the full list.
+
+### Reproducibility
+
+```sh
+blood check && blood lint && blood test
+python3 tests/test_proxy.py
+python3 bench/run_bench.py --build
+# optional cross-project benchmark (see Comparison section for microsocks build):
+python3 bench/compare_proxies.py --build --microsocks /tmp/microsocks/microsocks
+```
+
+Release status: **0.1.0 — implementation, tests, benchmarks, and comparisons complete**;
+source is committed locally on `main`, with compiled `socks5` and `bench/loadgen/loadgen`
+binaries present in the working tree.
 
 ## Features
 
@@ -35,8 +155,12 @@ dns.blood             DNS worker pool protocol (threads + Channel + Waker)
 *_tests.blood         Blood unit tests (protocol + config)
 tests/test_proxy.py   automated Python integration/compliance/failure/cleanup tests
 bench/run_bench.py    reproducible throughput/latency/capacity/memory/soak benchmark suite
+bench/compare_proxies.py  head-to-head harness for another SOCKS5 binary (microsocks)
 bench/loadgen/        small Blood blocking TCP load generator / sink / source helpers
-bench/results.json    latest measured results on this machine
+bench/results.json    latest measured results for Vena
+bench/comparison.json latest Vena vs microsocks results
+README.md             usage, architecture, public report, benchmarks, comparisons, limitations
+LICENSE               MIT
 ```
 
 ## Build
