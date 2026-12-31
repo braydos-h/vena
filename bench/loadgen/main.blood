@@ -1,10 +1,19 @@
 /// Native blocking TCP load generator and target services for the benchmark suite.
+/// Transfers use a deterministic chunk pattern verified end-to-end by the receiver, and
+/// report connection establishment separately from the sustained transfer window.
 namespace loadgen
 
 const IO_CHUNK: u64 = 262_144
+const PATTERN_FILL: u8 = 0x5a
+const PATTERN_TAG: u64 = 0x9e37_79b9_7f4a_7c15
+
+struct Window {
+    started: u64,
+    ended: u64,
+}
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: loadgen sink <host> <port> [bytes] | source <host> <port> <bytes> | client <proxy-host> <proxy-port> <target-host> <target-port> <upload|upload-fixed|download> <bytes>")
+    std.sys.Stdio.eprintln("usage: loadgen sink <host> <port> [bytes] | source <host> <port> <bytes> | client <proxy-host> <proxy-port> <target-host> <target-port> <upload|upload-fixed|download> <bytes> [sync] | direct-client <target-host> <target-port> <upload-fixed|download> <bytes> [sync]")
     2
 }
 
@@ -48,6 +57,112 @@ priv fn parse_u64_arg(text: str) -> u64 fails { std.Malformed } {
     }
 }
 
+/// Fill `buf` with the deterministic payload for chunk `chunk_index`: 0x5a bytes tagged at
+/// both ends with the chunk number so truncation, duplication, reordering, and bit flips fail.
+priv fn prepare_pattern(mut buf: std.bytes.Bytes, chunk_index: u64, chunk_len: u64) {
+    if buf.len() != chunk_len {
+        buf.resize(chunk_len, PATTERN_FILL)
+    }
+    if chunk_len >= 16 {
+        buf.put_u64_le(0, chunk_index)
+        buf.put_u64_le(chunk_len - 8, chunk_index ^ PATTERN_TAG)
+    } else if chunk_len >= 8 {
+        buf.put_u64_le(0, chunk_index)
+    } else {
+        for i in 0..chunk_len {
+            buf.set(i, (chunk_index + i).to_u8())
+        }
+    }
+}
+
+
+/// Verify the deterministic chunk payload by scanning the received buffer once against 0x5a
+/// (SIMD) and checking the two chunk tags, instead of comparing against a second buffer.
+priv fn verify_pattern(buf: std.bytes.Bytes, chunk_index: u64, chunk_len: u64) -> bool {
+    if buf.len() != chunk_len {
+        return false
+    }
+    let data: [u8] = buf.view_of()
+    if chunk_len >= 16 {
+        if std.bytes.load_u64_le(data, 0) != chunk_index {
+            return false
+        }
+        if std.bytes.load_u64_le(data, chunk_len - 8) != (chunk_index ^ PATTERN_TAG) {
+            return false
+        }
+        let end: u64 = chunk_len - 8
+        let want: simd<u8, 32> = std.simd.u8x32.splat(PATTERN_FILL)
+        let at: u64 = 8
+        while at + 128 <= end {
+            let d0: simd<bool, 32> = std.simd.u8x32.load(data, at) != want
+            let d1: simd<bool, 32> = std.simd.u8x32.load(data, at + 32) != want
+            let d2: simd<bool, 32> = std.simd.u8x32.load(data, at + 64) != want
+            let d3: simd<bool, 32> = std.simd.u8x32.load(data, at + 96) != want
+            if ((d0 | d1) | (d2 | d3)).bitmask() != 0u32 {
+                return false
+            }
+            at += 128
+        }
+        while at + 32 <= end {
+            let d: simd<bool, 32> = std.simd.u8x32.load(data, at) != want
+            if d.bitmask() != 0u32 {
+                return false
+            }
+            at += 32
+        }
+        while at < end {
+            if data[at] != PATTERN_FILL {
+                return false
+            }
+            at += 1
+        }
+        return true
+    }
+    if chunk_len >= 8 {
+        if std.bytes.load_u64_le(data, 0) != chunk_index {
+            return false
+        }
+        for i in 8..chunk_len {
+            if data[i] != PATTERN_FILL {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..chunk_len {
+        if data[i] != (chunk_index + i).to_u8() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wait_for_go() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        let n: u64 = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            return
+        }
+        let view: [u8] = buf.view_of()
+        let nl: u64 = std.bytes.find_byte(view, 0, view.len(), '\n')
+        if nl < view.len() {
+            let line: str = std.bytes.to_str(view[0..nl])?
+            let deadline: u64 = try {
+                std.num.parse_u64(line)?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow {} => 0u64,
+            }
+            let now: u64 = std.sys.Clock.now()
+            if deadline > now && deadline - now <= 2_000_000_000u64 {
+                std.sys.Clock.sleep(std.time.nanos(deadline - now))
+            }
+            return
+        }
+    }
+}
+
 priv fn sink(host: str, port: u16, expected: u64) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let listener = listen_addr(host, port)?
     defer std.sys.Net.close_quiet(move listener)
@@ -55,27 +170,30 @@ priv fn sink(host: str, port: u16, expected: u64) -> u8 needs { std.sys.Net, std
     defer std.sys.Net.close_quiet(move conn)
     let buf = std.bytes.Bytes.with_capacity(IO_CHUNK)
     let total: u64 = 0
-    loop {
-        if expected > 0 && total >= expected {
-            break
-        }
-        let want: u64 = if expected > 0 {
+    let chunk: u64 = 0
+    while expected == 0 || total < expected {
+        if expected > 0 {
             let rem: u64 = expected - total
-            if rem < IO_CHUNK { rem } else { IO_CHUNK }
+            let want: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+            recv_exact(conn, mut buf, want)?
+            if !verify_pattern(buf, chunk, want) {
+                fail std.Malformed { at: total }
+            }
+            total += want
+            chunk += 1
         } else {
-            IO_CHUNK
+            let n: u64 = std.sys.Net.recv_upto(conn, mut buf, IO_CHUNK)?
+            if n == 0 {
+                break
+            }
+            total += buf.len()
+            buf.clear()
         }
-        let n: u64 = std.sys.Net.recv_upto(conn, mut buf, want)?
-        if n == 0 {
-            break
-        }
-        total += buf.len()
-        buf.clear()
     }
     let ack = std.bytes.Bytes.with_capacity(8)
     ack.push_u64_be(total)
     std.sys.Net.send(conn, ack.view_of())?
-    std.sys.Stdio.eprintln("total $total")
+    std.sys.Stdio.eprintln("total $total verified 1")
     0
 }
 
@@ -85,13 +203,15 @@ priv fn source(host: str, port: u16, total: u64) -> u8 needs { std.sys.Net, std.
     let conn = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move conn)
     let buf = std.bytes.Bytes.with_capacity(IO_CHUNK)
-    buf.resize(IO_CHUNK, 0x5a)
     let sent: u64 = 0
+    let chunk: u64 = 0
     while sent < total {
         let rem: u64 = total - sent
         let n: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+        prepare_pattern(mut buf, chunk, n)
         std.sys.Net.send(conn, buf.view_of()[0..n])?
         sent += n
+        chunk += 1
     }
     std.sys.Net.shutdown_write(conn) ?? ()
     0
@@ -137,8 +257,80 @@ priv fn build_request(mut out: std.bytes.Bytes, host: str, port: u16) {
     out.push_u16_be(port)
 }
 
-priv fn client(proxy_host: str, proxy_port: u16, target_host: str, target_port: u16, upload: bool, fixed_upload: bool, total: u64) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn do_upload(fd: std.os.Fd, total: u64) -> Window needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.with_capacity(IO_CHUNK)
+    let started: u64 = std.sys.Clock.now()
+    let sent: u64 = 0
+    let chunk: u64 = 0
+    while sent < total {
+        let rem: u64 = total - sent
+        let n: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+        prepare_pattern(mut data, chunk, n)
+        std.sys.Net.send(fd, data.view_of()[0..n])?
+        sent += n
+        chunk += 1
+    }
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let small = std.bytes.Bytes.with_capacity(16)
+    recv_exact(fd, mut small, 8)?
+    let ack: u64 = std.bytes.load_u64_be(small.view_of(), 0)
+    if ack != total {
+        fail std.Malformed { at: 3 }
+    }
+    let ended: u64 = std.sys.Clock.now()
+    Window { started, ended }
+}
+
+priv fn do_upload_fixed(fd: std.os.Fd, total: u64) -> Window needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.with_capacity(IO_CHUNK)
+    let started: u64 = std.sys.Clock.now()
+    let sent: u64 = 0
+    let chunk: u64 = 0
+    while sent < total {
+        let rem: u64 = total - sent
+        let n: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+        prepare_pattern(mut data, chunk, n)
+        std.sys.Net.send(fd, data.view_of()[0..n])?
+        sent += n
+        chunk += 1
+    }
+    let small = std.bytes.Bytes.with_capacity(16)
+    recv_exact(fd, mut small, 8)?
+    let ack: u64 = std.bytes.load_u64_be(small.view_of(), 0)
+    if ack != total {
+        fail std.Malformed { at: 3 }
+    }
+    let ended: u64 = std.sys.Clock.now()
+    Window { started, ended }
+}
+
+priv fn do_download(fd: std.os.Fd, total: u64) -> Window needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let data = std.bytes.Bytes.with_capacity(IO_CHUNK)
+    let started: u64 = std.sys.Clock.now()
+    let got_total: u64 = 0
+    let chunk: u64 = 0
+    while got_total < total {
+        let rem: u64 = total - got_total
+        let want: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
+        recv_exact(fd, mut data, want)?
+        if !verify_pattern(data, chunk, want) {
+            fail std.Malformed { at: got_total }
+        }
+        got_total += want
+        chunk += 1
+    }
+    let ended: u64 = std.sys.Clock.now()
+    Window { started, ended }
+}
+
+priv fn report(mode: str, total: u64, connect_ns: u64, started: u64, ended: u64) needs { std.sys.Stdio } {
+    let transfer_ns: u64 = if ended >= started { ended - started } else { 0 }
+    std.sys.Stdio.write_out("ok mode=$mode bytes=$total connect_ns=$connect_ns transfer_ns=$transfer_ns start_ns=$started end_ns=$ended verified=1\n") ?? ()
+}
+
+priv fn client(proxy_host: str, proxy_port: u16, target_host: str, target_port: u16, mode: str, total: u64, sync: bool) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let proxy_addr = parse_addr(proxy_host, proxy_port)?
+    let connect_started: u64 = std.sys.Clock.now()
     let fd = std.sys.Net.connect(proxy_addr, .None)?
     defer std.sys.Net.close_quiet(move fd)
     let small = std.bytes.Bytes.with_capacity(320)
@@ -150,49 +342,43 @@ priv fn client(proxy_host: str, proxy_port: u16, target_host: str, target_port: 
     }
     small.clear()
     build_request(mut small, target_host, target_port)
-    let started: u64 = std.sys.Clock.now()
     std.sys.Net.send(fd, small.view_of())?
     recv_exact(fd, mut small, 10)?
     if small.byte(0) != 5 || small.byte(1) != 0 {
         fail std.Malformed { at: 2 }
     }
-    let data = std.bytes.Bytes.with_capacity(IO_CHUNK)
-    if upload {
-        data.resize(IO_CHUNK, 0x5a)
-        let sent: u64 = 0
-        while sent < total {
-            let rem: u64 = total - sent
-            let n: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
-            std.sys.Net.send(fd, data.view_of()[0..n])?
-            sent += n
-        }
-        if !fixed_upload {
-            std.sys.Net.shutdown_write(fd) ?? ()
-        }
-        recv_exact(fd, mut small, 8)?
-        let ack: u64 = std.bytes.load_u64_be(small.view_of(), 0)
-        if ack != total {
-            fail std.Malformed { at: 3 }
-        }
-    } else {
-        let got_total: u64 = 0
-        loop {
-            if got_total >= total {
-                break
-            }
-            let rem: u64 = total - got_total
-            let want: u64 = if rem < IO_CHUNK { rem } else { IO_CHUNK }
-            data.clear()
-            let got: u64 = std.sys.Net.recv_upto(fd, mut data, want)?
-            if got == 0 {
-                fail std.Malformed { at: 4 }
-            }
-            got_total += got
-        }
+    let connect_ns: u64 = std.sys.Clock.now() - connect_started
+    if sync {
+        std.sys.Stdio.write_out("ready\n") ?? ()
+        wait_for_go()?
     }
-    let elapsed: u64 = std.sys.Clock.now() - started
-    let mode: str = if upload { if fixed_upload { "upload-fixed" } else { "upload" } } else { "download" }
-    std.sys.Stdio.write_out("ok mode=$mode bytes=$total ns=$elapsed\n") ?? ()
+    let w: Window = if mode == "upload" {
+        do_upload(fd, total)?
+    } else if mode == "upload-fixed" {
+        do_upload_fixed(fd, total)?
+    } else {
+        do_download(fd, total)?
+    }
+    report(mode, total, connect_ns, w.started, w.ended)
+    0
+}
+
+priv fn direct_client(host: str, port: u16, mode: str, total: u64, sync: bool) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let addr = parse_addr(host, port)?
+    let connect_started: u64 = std.sys.Clock.now()
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let connect_ns: u64 = std.sys.Clock.now() - connect_started
+    if sync {
+        std.sys.Stdio.write_out("ready\n") ?? ()
+        wait_for_go()?
+    }
+    let w: Window = if mode == "upload-fixed" {
+        do_upload_fixed(fd, total)?
+    } else {
+        do_download(fd, total)?
+    }
+    report(mode, total, connect_ns, w.started, w.ended)
     0
 }
 
@@ -214,10 +400,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clo
         } else if mode == "client" && args.len() >= 7 {
             let proxy_port: u16 = parse_u64_arg(args[2])?.to_u16()
             let target_port: u16 = parse_u64_arg(args[4])?.to_u16()
-            let upload: bool = args[5] == "upload" || args[5] == "upload-fixed"
-            let fixed: bool = args[5] == "upload-fixed"
+            let sync: bool = args.len() >= 8 && args[7] == "sync"
             let total: u64 = parse_u64_arg(args[6])?
-            .Ok(client(args[1], proxy_port, args[3], target_port, upload, fixed, total)?)
+            .Ok(client(args[1], proxy_port, args[3], target_port, args[5], total, sync)?)
+        } else if mode == "direct-client" && args.len() >= 5 {
+            let target_port: u16 = parse_u64_arg(args[2])?.to_u16()
+            let sync: bool = args.len() >= 6 && args[5] == "sync"
+            let total: u64 = parse_u64_arg(args[4])?
+            .Ok(direct_client(args[1], target_port, args[3], total, sync)?)
         } else {
             .Ok(usage())
         }

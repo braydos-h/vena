@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Head-to-head comparison of this Blood SOCKS5 proxy against microsocks.
 
-Both proxies are driven by the same native Blood loadgen, the same local echo
-target, and the same client scripts. Upload uses fixed-length sink acknowledgements
-(so proxies that do not forward TCP half-close can still be compared fairly) and
-download uses a fixed-length source.
+Both proxies are driven by the same native Blood loadgen (with end-to-end payload
+verification), the same local echo target, and the same measurement helpers.
 
 Prepare microsocks separately, for example:
 
@@ -15,7 +13,6 @@ Prepare microsocks separately, for example:
 import argparse
 import json
 import os
-import re
 import socket
 import statistics
 import subprocess
@@ -37,8 +34,8 @@ def free_port():
 
 
 class BloodProxy:
-    def __init__(self, *args, **kwargs):
-        self.px = rb.Proxy(*args, **kwargs)
+    def __init__(self, binary=rb.BINARY, *args, **kwargs):
+        self.px = rb.Proxy(binary, *args, **kwargs)
 
     def __enter__(self):
         self.px.__enter__()
@@ -51,8 +48,10 @@ class BloodProxy:
 
 
 class MicrosocksProxy:
-    def __init__(self, *args, **kwargs):
-        self.args = args
+    def __init__(self, binary="", *args, **kwargs):
+        self.binary = binary
+        self.port = None
+        self.proc = None
 
     def __enter__(self):
         self.port = free_port()
@@ -86,73 +85,86 @@ class MicrosocksProxy:
             self.proc.stderr.close()
 
 
-def transfer(cls, mode, total):
-    with cls() as px:
-        if mode == "upload-fixed":
-            target, tport = rb.start_loadgen(["sink", "127.0.0.1", "0", str(total)])
+def transfer(cls, binary, mode, total, cpu_hz):
+    with cls(binary, "--idle-timeout", "0") as px:
+        lg_mode = "upload-fixed" if mode == "upload" else "download"
+        if mode == "upload":
+            target, tport = rb.start_loadgen(rb.LOADGEN, ["sink", "127.0.0.1", "0", str(total)])
         else:
-            target, tport = rb.start_loadgen(["source", "127.0.0.1", "0", str(total)])
+            target, tport = rb.start_loadgen(rb.LOADGEN, ["source", "127.0.0.1", "0", str(total)])
         try:
-            cpu0 = rb.read_cpu_seconds(px.proc.pid)
-            r = subprocess.run(
-                [rb.LOADGEN, "client", "127.0.0.1", str(px.port), "127.0.0.1", str(tport), mode, str(total)],
-                capture_output=True, text=True, timeout=120,
+            if cls is BloodProxy:
+                cpu0 = rb.read_sched_runtime_ns(px.proc.pid) / 1e9
+            else:
+                u0, sv0 = rb.read_cpu_times(px.proc.pid)
+                cpu0 = u0 + sv0
+            out, err, code, ru = rb.run_capture(
+                [rb.LOADGEN, "client", "127.0.0.1", str(px.port), "127.0.0.1", str(tport),
+                 lg_mode, str(total)],
+                timeout=180,
             )
-            cpu1 = rb.read_cpu_seconds(px.proc.pid)
-            if r.returncode != 0:
-                raise RuntimeError(f"{mode} failed: {r.stdout} {r.stderr}")
-            ns = int(re.search(r"ns=(\d+)", r.stdout).group(1))
+            if cls is BloodProxy:
+                cpu1 = rb.read_sched_runtime_ns(px.proc.pid) / 1e9
+            else:
+                u1, sv1 = rb.read_cpu_times(px.proc.pid)
+                cpu1 = u1 + sv1
+            target_ru = rb.finish_proc(target, grace=1.0)
+            if code != 0:
+                raise RuntimeError(f"{mode} failed: rc={code} {out!r} {err!r}")
+            info = rb.parse_client_line(out)
+            if info["bytes"] != total or not info["verified"]:
+                raise RuntimeError(f"integrity failure: {info}")
+            transfer_ns = info["transfer_ns"]
             proxy_cpu = max(0.0, cpu1 - cpu0)
             return {
                 "mode": mode,
                 "bytes": total,
-                "elapsed_ms": round(ns / 1e6, 3),
-                "gbps": round(total * 8 / ns, 3),
-                "proxy_cpu_ms": round(proxy_cpu * 1000.0, 1),
-                "proxy_cpu_pct_one_core": round(proxy_cpu / (ns / 1e9) * 100.0, 2),
+                "integrity_verified": bool(info["verified"]),
+                "connect_ms": round(info["connect_ns"] / 1e6, 3),
+                "transfer_ms": round(transfer_ns / 1e6, 3),
+                "gbps": round(total * 8.0 / transfer_ns, 3),
+                "proxy_cpu_ms": round(proxy_cpu * 1000.0, 2),
+                "proxy_cpu_pct_one_core": round(proxy_cpu / (transfer_ns / 1e9) * 100.0, 2),
+                "proxy_cpu_ms_per_gib": round(proxy_cpu * 1000.0 / (total / (1024 ** 3)), 2),
+                "proxy_cycles_per_byte_est": round(proxy_cpu * cpu_hz / total, 4) if cpu_hz else 0.0,
+                "client_cpu_ms": round(rb.ru_cpu_seconds(ru) * 1000.0, 2),
+                "target_cpu_ms": round(rb.ru_cpu_seconds(target_ru) * 1000.0, 2),
                 "rss_peak_kb": rb.read_hwm_kb(px.proc.pid),
             }
         finally:
-            rb.stop_proc(target)
+            rb.finish_proc(target, grace=1.0)
 
 
-def measure_proxy(name, cls, binary_path, echo_port, args):
+def measure_proxy(name, cls, binary_path, echo_port, args, cpu_hz):
     total = args.size_mb * 1024 * 1024
     result = {"name": name, "binary_size_bytes": os.path.getsize(binary_path)}
 
-    with cls() as px:
+    with cls(binary_path) as px:
         time.sleep(0.1)
         result["idle"] = {"rss_kb": rb.read_rss_kb(px.proc.pid), "fds": rb.fd_count(px.proc.pid)}
 
     throughput = {}
-    for mode in ("upload-fixed", "download"):
+    for mode in ("upload", "download"):
         runs = []
         for _ in range(args.runs):
-            run = transfer(cls, mode, total)
+            run = transfer(cls, binary_path, mode, total, cpu_hz)
             runs.append(run)
-            print(f"  {name} {mode}: {run['gbps']:.2f} Gbps ({run['elapsed_ms']} ms)", flush=True)
+            print(f"  {name} {mode}: {run['gbps']:.2f} Gbps ({run['transfer_ms']} ms)", flush=True)
         throughput[mode] = {
             "runs": runs,
             "mean_gbps": round(statistics.mean(r["gbps"] for r in runs), 3),
             "min_gbps": min(r["gbps"] for r in runs),
             "max_gbps": max(r["gbps"] for r in runs),
             "proxy_cpu_pct_one_core": round(
-                sum(r["proxy_cpu_ms"] for r in runs) / sum(r["elapsed_ms"] for r in runs) * 100.0, 2
+                sum(r["proxy_cpu_ms"] for r in runs) / sum(r["transfer_ms"] for r in runs) * 100.0, 2
             ),
+            "integrity_verified": all(r["integrity_verified"] for r in runs),
         }
     result["throughput"] = throughput
 
-    with cls() as px:
-        result["latency"] = rb.measure_latency((binary_path, px.port), echo_port, args.latency_iters)
-    if cls is MicrosocksProxy:
-        original_proxy = rb.Proxy
-        rb.Proxy = MicrosocksProxy
-        try:
-            result["capacity"] = rb.measure_capacity(binary_path, echo_port, args.conns)
-        finally:
-            rb.Proxy = original_proxy
-    else:
-        result["capacity"] = rb.measure_capacity(binary_path, echo_port, args.conns)
+    with cls(binary_path) as px:
+        result["latency"] = rb.measure_latency(px.port, echo_port, args.latency_iters)
+    result["capacity"] = rb.measure_capacity(binary_path, echo_port, args.conns, proxy_factory=cls)
     return result
 
 
@@ -169,10 +181,11 @@ def main():
     args = ap.parse_args()
 
     if args.build:
-        rb.build_all()
+        rb.build_all(rb.BINARY, "s", "full", rb.LOADGEN)
     if not args.microsocks or not os.path.exists(args.microsocks):
         raise SystemExit("--microsocks PATH must point to a built microsocks binary")
     MICROSOCKS = os.path.abspath(args.microsocks)
+    cpu_hz = rb.cpu_hz_from_env(rb.hardware_info())
 
     results = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -183,10 +196,10 @@ def main():
     echo = rb.EchoServer()
     try:
         results["proxies"]["blood_socks5"] = measure_proxy(
-            "blood_socks5", BloodProxy, rb.BINARY, echo.port, args
+            "blood_socks5", BloodProxy, rb.BINARY, echo.port, args, cpu_hz
         )
         results["proxies"]["microsocks"] = measure_proxy(
-            "microsocks", MicrosocksProxy, MICROSOCKS, echo.port, args
+            "microsocks", MicrosocksProxy, MICROSOCKS, echo.port, args, cpu_hz
         )
     finally:
         echo.close()
